@@ -37,7 +37,7 @@ import urllib.parse
 import uuid
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
-__version__ = "1.1.35"
+__version__ = "1.1.36"
 
 # --------------------------------------------------------------------------- paths
 
@@ -505,6 +505,8 @@ def translate_tools(tools: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], 
     offered = set()
 
     def add(fn: Dict[str, Any], ns: Optional[str]) -> None:
+        if fn.get("parameters") is not None and not isinstance(fn["parameters"], dict):
+            raise ValueError("function parameters must be a JSON object")
         name = fn.get("name")
         if not name or (ns, name) in offered:
             return
@@ -566,6 +568,11 @@ def repair_tool_pairs(msgs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 def translate_request(req: Dict[str, Any], *, text_only: bool = False, replay_reasoning: bool = False,
                       model_override: Optional[str] = None) -> Tuple[Dict[str, Any], Dict[str, Tuple[Optional[str], str]]]:
     """Responses API request -> Chat Completions request (stateless; Codex resends history)."""
+    if not isinstance(req, dict):
+        raise ValueError("request must be a JSON object")
+    for key, types in (("reasoning", (dict,)), ("input", (str, list)), ("tools", (list,))):
+        if req.get(key) is not None and not isinstance(req[key], types):
+            raise ValueError("invalid type for " + key)
     tools, names = translate_tools(req.get("tools") or [])
     aliases = {identity: wire for wire, identity in names.items()}
 
@@ -1016,12 +1023,19 @@ class ShimHandler(http.server.BaseHTTPRequestHandler):
         if not self._path().endswith("/responses"):
             return self._send_json(404, {"error": {"message": "cu-local shim only serves /v1/responses"}})
         try:
-            req = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+            length = int(self.headers.get("Content-Length") or 0)
+            if length <= 0:
+                raise ValueError
         except ValueError:
-            return self._send_json(400, {"error": {"message": "invalid JSON"}})
-        chat, names = translate_request(req, text_only=self.server.text_only,
-                                        replay_reasoning=self.server.replay_reasoning,
-                                        model_override=self.server.model_override)
+            self.close_connection = True
+            return self._send_json(400, {"error": {"message": "expected a positive Content-Length"}})
+        try:
+            req = json.loads(self.rfile.read(length))
+            chat, names = translate_request(req, text_only=self.server.text_only,
+                                            replay_reasoning=self.server.replay_reasoning,
+                                            model_override=self.server.model_override)
+        except (ValueError, TypeError, AttributeError):
+            return self._send_json(400, {"error": {"message": "invalid Responses request"}})
         up = urllib.request.Request(self.server.upstream + "/chat/completions",
                                     data=json.dumps(chat).encode(), headers=self._headers(), method="POST")
         try:
