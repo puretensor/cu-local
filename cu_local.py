@@ -32,7 +32,7 @@ import urllib.request
 import uuid
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
-__version__ = "1.1.14"
+__version__ = "1.1.15"
 
 # --------------------------------------------------------------------------- paths
 
@@ -131,13 +131,14 @@ def load_cua_server(manifest_path: str) -> Dict[str, Any]:
 
 
 def pick_profile(models: List[Dict[str, Any]], preferred: Iterable[str] = PREFERRED_PROFILES) -> Dict[str, Any]:
-    by_slug = {m.get("slug"): m for m in models if isinstance(m, dict)}
+    usable = [m for m in models if isinstance(m, dict) and m.get("tool_mode")
+              and (m.get("base_instructions") or isinstance(m.get("model_messages"), dict) and m["model_messages"])]
+    by_slug = {m.get("slug"): m for m in usable}
     for slug in preferred:
         if slug in by_slug:
             return by_slug[slug]
-    for m in models:
-        if isinstance(m, dict) and m.get("tool_mode") and (m.get("model_messages") or m.get("base_instructions")):
-            return m
+    if usable:
+        return usable[0]
     raise ValueError("no usable model profile in Codex's model cache")
 
 
