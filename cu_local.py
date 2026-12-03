@@ -36,7 +36,7 @@ import urllib.parse
 import uuid
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
-__version__ = "1.1.29"
+__version__ = "1.1.30"
 
 # --------------------------------------------------------------------------- paths
 

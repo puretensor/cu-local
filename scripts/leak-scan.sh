@@ -30,19 +30,18 @@ printf '%s\n' "$PATTERNS" > "$PAT"
 [ -f "$EXTRA" ] && grep -v '^[[:space:]]*$' "$EXTRA" >> "$PAT"
 
 if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-  git ls-files -z --cached --others --exclude-standard > "$LIST" || exit 2
+  git ls-files -z --cached --others --exclude-standard -- . ':(exclude,literal)scripts/leak-scan.sh' > "$LIST" || exit 2
 else
-  find . -type f -not -path './.git/*' -print0 > "$LIST" || exit 2
+  find . -type f -not -path './.git/*' -not -path './scripts/leak-scan.sh' -print0 > "$LIST" || exit 2
 fi
 
 # grep exit status: 0 match, 1 no match, 2 error. Treat errors as failures.
 # The scanner itself is excluded (it contains the patterns).
-xargs -0 grep -nIiE -f "$PAT" -- < "$LIST" > "$OUT" 2>&1
+xargs -0 grep -lIiE -f "$PAT" -- < "$LIST" > "$OUT" 2>&1
 rc=$?
-grep -v '^scripts/leak-scan.sh:' "$OUT" > "$OUT.f" 2>/dev/null; mv "$OUT.f" "$OUT"
 if [ -s "$OUT" ]; then
   cat "$OUT"
-  echo "LEAK: matches above" >&2
+  echo "LEAK: scan findings in the files above" >&2
   exit 1
 fi
 if [ "$rc" -gt 1 ] && [ "$rc" -ne 123 ]; then
