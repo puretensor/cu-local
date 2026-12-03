@@ -32,7 +32,7 @@ import urllib.request
 import uuid
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
-__version__ = "1.1.9"
+__version__ = "1.1.10"
 
 # --------------------------------------------------------------------------- paths
 
@@ -85,9 +85,14 @@ def codex_binary() -> str:
 def load_user_config() -> Dict[str, Any]:
     try:
         with open(USER_CONFIG) as f:
-            return json.load(f)
-    except (OSError, ValueError):
+            cfg = json.load(f)
+        if not isinstance(cfg, dict):
+            raise ValueError("expected a JSON object")
+        return cfg
+    except FileNotFoundError:
         return {}
+    except (OSError, ValueError) as e:
+        die("cannot read %s: %s" % (USER_CONFIG, e))
 
 
 def save_user_config(cfg: Dict[str, Any]) -> None:
