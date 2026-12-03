@@ -30,6 +30,10 @@ case "$(basename -- "$0")" in
 esac
 
 mkdir -p "$BIN"
+if [ -d "$BIN/cu-local" ]; then
+  echo "Cannot install cu-local: $BIN/cu-local is a directory" >&2
+  exit 1
+fi
 TMP=$(mktemp "$BIN/.cu-local.XXXXXX")
 trap 'rm -f "$TMP"' EXIT INT TERM
 if [ -n "$SRC" ]; then
