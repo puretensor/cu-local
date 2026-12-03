@@ -35,7 +35,7 @@ import urllib.parse
 import uuid
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
-__version__ = "1.1.22"
+__version__ = "1.1.23"
 
 # --------------------------------------------------------------------------- paths
 
@@ -1128,7 +1128,7 @@ def probe_chat(base_url: str, model: str, api_key: Optional[str] = None, image: 
     msg = ((data.get("choices") or [{}])[0].get("message")) or {}
     if image:
         ans = (msg.get("content") or "").lower()
-        return {"ok": "red" in ans, "answer": ans[:60], "seconds": dt}
+        return {"ok": re.fullmatch(r"red[.!]?", ans.strip()) is not None, "answer": ans[:60], "seconds": dt}
     calls = msg.get("tool_calls") or []
     ok = any((c.get("function") or {}).get("name") == "mcp__probe__ping" for c in calls)
     return {"ok": ok, "reason": None if ok else "model did not emit a tool call", "seconds": dt,
