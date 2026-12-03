@@ -36,7 +36,7 @@ import urllib.parse
 import uuid
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
-__version__ = "1.1.30"
+__version__ = "1.1.31"
 
 # --------------------------------------------------------------------------- paths
 
@@ -113,18 +113,14 @@ def edit_user_config() -> Iterator[Dict[str, Any]]:
 # --------------------------------------------------------------------------- plugin + catalog
 
 def find_plugin_manifest(src_home: str = SRC_CODEX_HOME) -> str:
-    pats = [
-        os.path.join(src_home, "plugins/cache/openai-bundled/unified-computer-use/*/.mcp.json"),
-        os.path.join(src_home, "plugins/cache/*/unified-computer-use/*/.mcp.json"),
-    ]
-    found: List[str] = []
-    for p in pats:
-        found.extend(glob.glob(p))
+    cache = os.path.join(src_home, "plugins", "cache")
+    found = glob.glob(os.path.join(cache, "*", "unified-computer-use", "*", ".mcp.json"))
     if not found:
         raise FileNotFoundError(
             "Computer Use plugin not found under %s/plugins. Open ChatGPT.app, enable "
             "Computer Use once, then retry." % src_home)
-    return max(found, key=os.path.getmtime)
+    bundled = os.path.join(cache, "openai-bundled", "")
+    return max(found, key=lambda path: (os.path.getmtime(path), path.startswith(bundled)))
 
 
 def load_cua_server(manifest_path: str) -> Dict[str, Any]:
