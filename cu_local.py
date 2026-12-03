@@ -36,7 +36,7 @@ import urllib.parse
 import uuid
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
-__version__ = "1.1.28"
+__version__ = "1.1.29"
 
 # --------------------------------------------------------------------------- paths
 
@@ -1464,14 +1464,17 @@ def bench_verify(task: str, d: str, last: str, token: str) -> bool:
 
 
 def _kill_group(p: "subprocess.Popen[Any]") -> None:
-    for sig in (signal.SIGTERM, signal.SIGKILL):
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(p.pid, sig)
-        try:
-            p.wait(10)
-            return
-        except subprocess.TimeoutExpired:
-            continue
+    try:
+        os.killpg(p.pid, signal.SIGTERM)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            p.poll()  # Reap the leader so its zombie cannot keep an empty group visible.
+            os.killpg(p.pid, 0)
+            time.sleep(0.05)
+        os.killpg(p.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    p.wait()
 
 
 BENCH_APPS = ("Calculator", "TextEdit")
@@ -1548,7 +1551,7 @@ def cmd_bench(ns: argparse.Namespace, extra: List[str]) -> int:
                     pass
                 finally:
                     # Ctrl-C does not reach a detached session: stop it on every exit path.
-                    if p.poll() is None:
+                    if rc == 124 or p.poll() is None:
                         _kill_group(p)
             secs = time.time() - t0
             last = ""
