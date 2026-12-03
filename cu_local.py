@@ -13,6 +13,7 @@ Python 3.9+, standard library only.  https://github.com/puretensor/cu-local
 """
 import argparse
 import contextlib
+import fcntl
 import glob
 import http.server
 import io
@@ -35,7 +36,7 @@ import urllib.parse
 import uuid
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
-__version__ = "1.1.25"
+__version__ = "1.1.26"
 
 # --------------------------------------------------------------------------- paths
 
@@ -98,12 +99,15 @@ def load_user_config() -> Dict[str, Any]:
         die("cannot read %s: %s" % (USER_CONFIG, e))
 
 
-def save_user_config(cfg: Dict[str, Any]) -> None:
+@contextlib.contextmanager
+def edit_user_config() -> Iterator[Dict[str, Any]]:
     os.makedirs(STATE, exist_ok=True)
-    tmp = "%s.%d.%s.tmp" % (USER_CONFIG, os.getpid(), uuid.uuid4().hex[:6])
-    with open(tmp, "w") as f:
-        json.dump(cfg, f, indent=2, sort_keys=True)
-    os.replace(tmp, USER_CONFIG)
+    # Lock a stable inode. The config inode itself changes at each atomic replace.
+    with open(USER_CONFIG + ".lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        cfg = load_user_config()
+        yield cfg
+        _write_atomic(USER_CONFIG, json.dumps(cfg, indent=2, sort_keys=True))
 
 
 # --------------------------------------------------------------------------- plugin + catalog
@@ -1251,9 +1255,8 @@ def decide_shim(s: Settings, model: str) -> str:
         info("native probe temporarily unavailable; using shim for this run")
         return "shim"
     mode = "native" if probe.get("ok") else "shim"
-    cfg = load_user_config()
-    cfg.setdefault("probe", {})[key] = mode
-    save_user_config(cfg)
+    with edit_user_config() as cfg:
+        cfg.setdefault("probe", {})[key] = mode
     info("using %s mode" % mode)
     return mode
 
@@ -1410,15 +1413,14 @@ def cmd_doctor(ns: argparse.Namespace) -> int:
         flags.append("--text-only")
     print('\nRecommended: cu-local run %s "<task>"' % shlex.join(flags))
     if ns.save:
-        cfg = load_user_config()
-        cfg.update({"endpoint": endpoint, "model": model, "shim": "on" if mode == "shim" else "off",
-                    "text_only": not vision})
-        for field, value in (("api_key_env", settings.api_key_env), ("context", ctx or settings.context)):
-            if value is None:
-                cfg.pop(field, None)
-            else:
-                cfg[field] = value
-        save_user_config(cfg)
+        with edit_user_config() as cfg:
+            cfg.update({"endpoint": endpoint, "model": model, "shim": "on" if mode == "shim" else "off",
+                        "text_only": not vision})
+            for field, value in (("api_key_env", settings.api_key_env), ("context", ctx or settings.context)):
+                if value is None:
+                    cfg.pop(field, None)
+                else:
+                    cfg[field] = value
         print("Saved to %s" % USER_CONFIG)
     print("\n%s" % ("All checks passed." if not fatal else "Some checks failed (see ✗ above)."))
     return 1 if fatal else 0
