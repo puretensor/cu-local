@@ -35,7 +35,7 @@ import urllib.parse
 import uuid
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
-__version__ = "1.1.23"
+__version__ = "1.1.24"
 
 # --------------------------------------------------------------------------- paths
 
@@ -692,7 +692,8 @@ class StreamTranslator:
         self.open_kind: Optional[str] = None       # "reasoning" | "message"
         self.reasoning: Optional[Dict[str, Any]] = None
         self.message: Optional[Dict[str, Any]] = None
-        self.calls: Dict[Any, Dict[str, Any]] = {}  # chat tool index (or index#n) -> item
+        self.calls: Dict[Any, Dict[str, Any]] = {}  # call identity -> Responses item
+        self.call_ids: Dict[str, Any] = {}
         self.index_key: Dict[Any, Any] = {}
         self.usage: Optional[Dict[str, Any]] = None
         self.finish: Optional[str] = None
@@ -790,13 +791,18 @@ class StreamTranslator:
         ev: List[Dict[str, Any]] = []
         index = tc.get("index", pos)
         fn = tc.get("function") or {}
+        call_id = tc.get("id")
         idx_key = self.index_key.get(index, index)
-        it = self.calls.get(idx_key)
-        if it is not None and tc.get("id") and it.get("_upstream_id") and tc["id"] != it["_upstream_id"]:
-            # Same index, new id: the server reuses indexes for parallel calls.
-            idx_key = "%s#%d" % (index, len(self.calls))
+        if call_id:
+            if call_id in self.call_ids:
+                idx_key = self.call_ids[call_id]
+            elif idx_key in self.calls and self.calls[idx_key].get("_upstream_id"):
+                idx_key = (index, call_id)
+            self.call_ids[call_id] = idx_key
             self.index_key[index] = idx_key
-            it = None
+        it = self.calls.get(idx_key)
+        if it is not None and call_id:
+            it["_upstream_id"] = call_id
         if it is None:
             ev += self._close_open()
             flat = fn.get("name") or ""
