@@ -34,7 +34,7 @@ import urllib.parse
 import uuid
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
-__version__ = "1.1.19"
+__version__ = "1.1.20"
 
 # --------------------------------------------------------------------------- paths
 
@@ -1478,6 +1478,10 @@ def cmd_bench(ns: argparse.Namespace, extra: List[str]) -> int:
         raise SystemExit(128 + signum)  # unwinds through the worker cleanup
     signal.signal(signal.SIGTERM, on_term)
     tasks = [t.strip() for t in ns.tasks.split(",") if t.strip()]
+    if ns.repeats < 1 or ns.timeout < 1:
+        die("--repeats and --timeout must both be positive")
+    if not tasks or len(set(tasks)) != len(tasks):
+        die("--tasks must contain at least one task and no duplicates")
     for t in tasks:
         if t not in BENCH_TASKS:
             die("unknown task %s (choose from %s)" % (t, ", ".join(BENCH_TASKS)))
