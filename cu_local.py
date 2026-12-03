@@ -35,7 +35,7 @@ import urllib.parse
 import uuid
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
-__version__ = "1.1.21"
+__version__ = "1.1.22"
 
 # --------------------------------------------------------------------------- paths
 
@@ -1541,7 +1541,7 @@ def cmd_bench(ns: argparse.Namespace, extra: List[str]) -> int:
             with contextlib.suppress(OSError):
                 with open(os.path.join(d, "last.txt"), errors="replace") as f:
                     last = f.read()
-            ok = bench_verify(t, d, last, token)
+            ok = rc == 0 and bench_verify(t, d, last, token)
             usage = {"input_tokens": 0, "cached_input_tokens": 0, "output_tokens": 0}
             calls = shell = 0
             with open(os.path.join(d, "events.jsonl"), errors="replace") as f:
