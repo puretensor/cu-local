@@ -35,7 +35,7 @@ def cell(d, task):
     ok = [r["seconds"] for r in runs if r["ok"]]
     return (statistics.median(ok) if ok else None), len(ok), len(runs)
 
-vmax = max([c[0] for d in series for t, _ in TASKS for c in [cell(d, t)] if c[0]] or [60])
+vmax = max([c[0] for d in series for t, _ in TASKS for c in [cell(d, t)] if c[0] is not None] or [60])
 step = 30 if vmax > 90 else 15
 axis_max = step * (int(vmax // step) + 1)
 
@@ -55,7 +55,7 @@ o = []
 o.append('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 %d %d" width="%d" height="%d" role="img" aria-labelledby="bt bd">' % (W, H, W, H))
 o.append('<title id="bt">Seconds per computer-use task, lower is better</title>')
 desc = "; ".join("%s: %s" % (d["label"], ", ".join(
-    "%s %s" % (t, ("%.0f s" % cell(d, t)[0]) if cell(d, t)[0] else "failed") for t, _ in TASKS)) for d in series)
+    "%s %s" % (t, ("%.0f s" % cell(d, t)[0]) if cell(d, t)[0] is not None else "failed") for t, _ in TASKS)) for d in series)
 o.append('<desc id="bd">%s</desc>' % escape(desc))
 css = ["text{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif}",
        ".t1{fill:#1F2328}.t2{fill:#59636E}.grid{stroke:#D1D9E0}.base{stroke:#818B98}"]
@@ -87,7 +87,7 @@ for task, title in TASKS:
     o.append('<text class="t1" x="%d" y="%d" font-size="15" font-weight="600">%s</text>' % (left, y - 10, escape(title)))
     for d in series:
         med, ok, n = cell(d, task)
-        if med:
+        if med is not None:
             w = max(x(med) - left, 6)
             r = min(4, w / 2)
             o.append('<path class="s%d" d="M%d %d h%.1f a%.1f %.1f 0 0 1 %.1f %.1f v%.1f a%.1f %.1f 0 0 1 -%.1f %.1f h-%.1f z"><title>%s, %s: %.1f s (%d/%d passed)</title></path>' % (
@@ -115,7 +115,7 @@ for d in series:
     cells = []
     for t, _ in TASKS:
         med, ok, n = cell(d, t)
-        cells.append("%.0f s" % med if med else "failed")
+        cells.append("%.0f s" % med if med is not None else "failed")
     passed = sum(1 for r in d["results"] if r["ok"])
     tk = tokens(d)
     rows.append("| %s | %s | %s | %s | %d/%d | %s |" % (
