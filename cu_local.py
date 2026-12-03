@@ -32,7 +32,7 @@ import urllib.request
 import uuid
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
-__version__ = "1.1.10"
+__version__ = "1.1.11"
 
 # --------------------------------------------------------------------------- paths
 
@@ -1183,7 +1183,12 @@ def decide_shim(s: Settings, model: str) -> str:
     if key in cache:
         return cache[key]
     info("probing %s/responses (first run only)..." % s.endpoint)
-    mode = "native" if probe_responses(s.endpoint, model, s.api_key).get("ok") else "shim"
+    probe = probe_responses(s.endpoint, model, s.api_key)
+    reason = probe.get("reason", "")
+    if reason.startswith("unreachable") or (reason.startswith("HTTP ") and reason not in ("HTTP 400", "HTTP 404", "HTTP 405", "HTTP 422", "HTTP 501")):
+        info("native probe temporarily unavailable; using shim for this run")
+        return "shim"
+    mode = "native" if probe.get("ok") else "shim"
     cfg = load_user_config()
     cfg.setdefault("probe", {})[key] = mode
     save_user_config(cfg)
