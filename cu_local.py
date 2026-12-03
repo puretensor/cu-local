@@ -29,10 +29,11 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import urllib.parse
 import uuid
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
-__version__ = "1.1.15"
+__version__ = "1.1.16"
 
 # --------------------------------------------------------------------------- paths
 
@@ -312,6 +313,24 @@ def screen_locked() -> Optional[bool]:
 
 # --------------------------------------------------------------------------- HTTP helpers
 
+class EndpointRedirectHandler(urllib.request.HTTPRedirectHandler):
+    @staticmethod
+    def origin(url: str) -> Tuple[str, Optional[str], Optional[int]]:
+        parts = urllib.parse.urlsplit(url)
+        port = parts.port if parts.port is not None else {"http": 80, "https": 443}.get(parts.scheme)
+        return parts.scheme, parts.hostname, port
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if redirected is not None and self.origin(req.full_url) != self.origin(redirected.full_url):
+            redirected.remove_header("Authorization")
+        return redirected
+
+
+def open_endpoint(req: urllib.request.Request, timeout: float) -> Any:
+    return urllib.request.build_opener(EndpointRedirectHandler()).open(req, timeout=timeout)
+
+
 def http_json(url: str, body: Optional[Dict[str, Any]] = None, timeout: float = 30,
               api_key: Optional[str] = None) -> Tuple[int, Any]:
     data = json.dumps(body).encode() if body is not None else None
@@ -320,7 +339,7 @@ def http_json(url: str, body: Optional[Dict[str, Any]] = None, timeout: float = 
         headers["Authorization"] = "Bearer " + api_key
     req = urllib.request.Request(url, data=data, headers=headers, method="POST" if data else "GET")
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with open_endpoint(req, timeout=timeout) as r:
             raw = r.read()
             code = r.status
     except urllib.error.HTTPError as e:
@@ -909,14 +928,13 @@ class ShimHandler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _path(self) -> str:
-        import urllib.parse
         return urllib.parse.urlsplit(self.path).path.rstrip("/")
 
     def do_GET(self) -> None:
         if self._path().endswith("/models"):
             req = urllib.request.Request(self.server.upstream + "/models", headers=self._headers())
             try:
-                with urllib.request.urlopen(req, timeout=30) as r:
+                with open_endpoint(req, timeout=30) as r:
                     return self._send_json(r.status, json.loads(r.read()))
             except Exception as e:  # noqa: BLE001
                 return self._send_json(502, {"error": {"message": "upstream /models failed: %s" % e}})
@@ -937,7 +955,7 @@ class ShimHandler(http.server.BaseHTTPRequestHandler):
         up = urllib.request.Request(self.server.upstream + "/chat/completions",
                                     data=json.dumps(chat).encode(), headers=self._headers(), method="POST")
         try:
-            resp = urllib.request.urlopen(up, timeout=self.server.timeout)
+            resp = open_endpoint(up, timeout=self.server.timeout)
         except urllib.error.HTTPError as e:
             body = self._redact(e.read().decode("utf-8", "replace"))
             self.log_message("upstream HTTP %s", e.code)
