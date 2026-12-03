@@ -37,7 +37,7 @@ import urllib.parse
 import uuid
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
-__version__ = "1.1.36"
+__version__ = "1.1.37"
 
 # --------------------------------------------------------------------------- paths
 
@@ -1248,8 +1248,8 @@ def _write_atomic(path: str, text: str) -> None:
 def prepare_home(s: Settings, model: str, base_url: str, context: int) -> Tuple[str, str]:
     """Write a Codex home for exactly these settings.
 
-    Homes are keyed by a hash of their contents, so concurrent runs against
-    different endpoints never overwrite each other's config.
+    Native homes are keyed by their contents. Each shim run owns a disposable
+    directory so its exit cleanup cannot remove another run's state.
     """
     work = os.path.join(STATE, "work")
     homes = os.path.join(STATE, "homes")
@@ -1262,12 +1262,15 @@ def prepare_home(s: Settings, model: str, base_url: str, context: int) -> Tuple[
     except (OSError, ValueError) as e:
         die(str(e))
     catalog_text = json.dumps({"models": [entry]})
-    key_src = catalog_text + "|" + render_codex_config(
-        cua, model=model, base_url=base_url, effort=s.effort, catalog_path="", api_key_env=s.api_key_env,
-        allow_shell=s.allow_shell, idle_timeout_ms=s.idle_timeout * 1000)
-    home = os.path.join(homes, hashlib.sha1(key_src.encode()).hexdigest()[:12])
-    os.makedirs(home, mode=0o700, exist_ok=True)
-    os.chmod(home, 0o700)
+    if s.shim_mode == "shim":
+        home = tempfile.mkdtemp(prefix="shim-", dir=homes)
+    else:
+        key_src = catalog_text + "|" + render_codex_config(
+            cua, model=model, base_url=base_url, effort=s.effort, catalog_path="", api_key_env=s.api_key_env,
+            allow_shell=s.allow_shell, idle_timeout_ms=s.idle_timeout * 1000)
+        home = os.path.join(homes, hashlib.sha1(key_src.encode()).hexdigest()[:12])
+        os.makedirs(home, mode=0o700, exist_ok=True)
+        os.chmod(home, 0o700)
     catalog = os.path.join(home, "catalog.json")
     _write_atomic(catalog, catalog_text)
     _write_atomic(os.path.join(home, "config.toml"), render_codex_config(
@@ -1282,7 +1285,7 @@ def prepare_home(s: Settings, model: str, base_url: str, context: int) -> Tuple[
 def _prune_homes(homes: str, keep: str, max_age_days: int = 7) -> None:
     cutoff = time.time() - max_age_days * 86400
     for d in glob.glob(os.path.join(homes, "*")):
-        if d == keep or not re.fullmatch(r"[0-9a-f]{12}", os.path.basename(d)) or os.path.islink(d):
+        if d == keep or not re.fullmatch(r"[0-9a-f]{12}|shim-[a-zA-Z0-9_-]+", os.path.basename(d)) or os.path.islink(d):
             continue
         try:
             if os.path.getmtime(d) >= cutoff or not os.path.isfile(os.path.join(d, "catalog.json")):

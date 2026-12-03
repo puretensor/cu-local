@@ -5,7 +5,7 @@ cu-local run "task"
   │
   ├─ reads ~/.codex/plugins/…/unified-computer-use/*/.mcp.json   (your installed plugin)
   ├─ reads ~/.codex/models_cache.json                           (Codex's cached model profiles)
-  ├─ writes ~/.cu-local/homes/<hash>/{config.toml,catalog.json} (one per distinct setting)
+  ├─ writes ~/.cu-local/homes/<hash>/{config.toml,catalog.json} (reused in native mode; a private temporary home in shim mode)
   ├─ starts the shim on 127.0.0.1:<random>                       (only when the server needs it)
   └─ CODEX_HOME=~/.cu-local/homes/<hash>  ChatGPT.app/…/codex exec -C ~/.cu-local/work "task"
          │
