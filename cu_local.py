@@ -15,6 +15,7 @@ import argparse
 import contextlib
 import fcntl
 import glob
+import hashlib
 import http.server
 import io
 import itertools
@@ -36,7 +37,7 @@ import urllib.parse
 import uuid
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
-__version__ = "1.1.31"
+__version__ = "1.1.32"
 
 # --------------------------------------------------------------------------- paths
 
@@ -382,7 +383,10 @@ SEP = "__"  # namespace separator for flattened tool names
 
 
 def _flat(ns: Optional[str], name: str) -> str:
-    return "%s%s%s" % (ns, SEP, name) if ns else name
+    flat = "%s%s%s" % (ns, SEP, name) if ns else name
+    if len(flat) <= 64:
+        return flat
+    return flat[:47] + "_" + hashlib.sha256(flat.encode()).hexdigest()[:16]
 
 
 def _text_of(parts: Any) -> str:
@@ -481,16 +485,27 @@ def flatten_schema(schema: Dict[str, Any]) -> Dict[str, Any]:
     return out
 
 
+def _unused_wire_name(base: str, used: Iterable[str]) -> str:
+    name = base
+    for n in itertools.count(2):
+        if name not in used:
+            return name
+        suffix = "_%d" % n
+        name = base[:64 - len(suffix)] + suffix
+
+
 def translate_tools(tools: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], Dict[str, Tuple[Optional[str], str]]]:
     """Responses tools -> Chat tools. Returns (chat_tools, flat_name -> (namespace, name))."""
     out: List[Dict[str, Any]] = []
     names: Dict[str, Tuple[Optional[str], str]] = {}
+    offered = set()
 
     def add(fn: Dict[str, Any], ns: Optional[str]) -> None:
         name = fn.get("name")
-        if not name:
+        if not name or (ns, name) in offered:
             return
-        flat = _flat(ns, name)
+        offered.add((ns, name))
+        flat = _unused_wire_name(_flat(ns, name), names.keys())
         names[flat] = (ns, name)
         f = {"name": flat, "parameters": flatten_schema(fn.get("parameters") or {"type": "object", "properties": {}})}
         desc = fn.get("description")
@@ -547,6 +562,20 @@ def repair_tool_pairs(msgs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 def translate_request(req: Dict[str, Any], *, text_only: bool = False, replay_reasoning: bool = False,
                       model_override: Optional[str] = None) -> Tuple[Dict[str, Any], Dict[str, Tuple[Optional[str], str]]]:
     """Responses API request -> Chat Completions request (stateless; Codex resends history)."""
+    tools, names = translate_tools(req.get("tools") or [])
+    aliases = {identity: wire for wire, identity in names.items()}
+
+    used_names = set(names)
+
+    def wire_name(item: Dict[str, Any]) -> str:
+        ns, name = item.get("namespace"), item.get("name") or "tool"
+        identity = (ns, name)
+        if identity not in aliases:
+            alias = _unused_wire_name(_flat(ns, name), used_names)
+            aliases[identity] = alias
+            used_names.add(alias)
+        return aliases[identity]
+
     msgs: List[Dict[str, Any]] = []
     system_parts: List[str] = []
     if req.get("instructions"):
@@ -615,7 +644,7 @@ def translate_request(req: Dict[str, Any], *, text_only: bool = False, replay_re
             a.setdefault("tool_calls", []).append({
                 "id": it.get("call_id") or it.get("id") or "call_" + uuid.uuid4().hex[:12],
                 "type": "function",
-                "function": {"name": _flat(it.get("namespace"), it.get("name") or "tool"), "arguments": args or "{}"},
+                "function": {"name": wire_name(it), "arguments": args or "{}"},
             })
             seen_non_system = True
         elif typ in ("function_call_output", "custom_tool_call_output"):
@@ -648,7 +677,6 @@ def translate_request(req: Dict[str, Any], *, text_only: bool = False, replay_re
     if system_parts:
         msgs.insert(0, {"role": "system", "content": "\n\n".join(p for p in system_parts if p)})
 
-    tools, names = translate_tools(req.get("tools") or [])
     out: Dict[str, Any] = {
         "model": model_override or req.get("model"),
         "messages": msgs,
@@ -661,7 +689,7 @@ def translate_request(req: Dict[str, Any], *, text_only: bool = False, replay_re
         if isinstance(tc, str) and tc in ("auto", "none", "required"):
             out["tool_choice"] = tc
         elif isinstance(tc, dict) and tc.get("name"):
-            out["tool_choice"] = {"type": "function", "function": {"name": _flat(tc.get("namespace"), tc["name"])}}
+            out["tool_choice"] = {"type": "function", "function": {"name": wire_name(tc)}}
         if req.get("parallel_tool_calls") is not None:
             out["parallel_tool_calls"] = bool(req["parallel_tool_calls"])
     if req.get("max_output_tokens"):
@@ -1198,7 +1226,6 @@ def prepare_home(s: Settings, model: str, base_url: str, context: int) -> Tuple[
     Homes are keyed by a hash of their contents, so concurrent runs against
     different endpoints never overwrite each other's config.
     """
-    import hashlib
     work = os.path.join(STATE, "work")
     homes = os.path.join(STATE, "homes")
     os.makedirs(work, exist_ok=True)
