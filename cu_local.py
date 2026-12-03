@@ -36,7 +36,7 @@ import urllib.parse
 import uuid
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
-__version__ = "1.1.26"
+__version__ = "1.1.27"
 
 # --------------------------------------------------------------------------- paths
 
@@ -1185,10 +1185,15 @@ def resolve_model(s: Settings) -> Tuple[str, Optional[int]]:
 
 
 def _write_atomic(path: str, text: str) -> None:
-    tmp = "%s.%d.tmp" % (path, os.getpid())
-    with open(tmp, "w", encoding="utf-8") as f:
-        f.write(text)
-    os.replace(tmp, path)
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=os.path.dirname(path),
+                                     delete=False) as f:
+        try:
+            f.write(text)
+            f.close()
+            os.replace(f.name, path)
+        finally:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(f.name)
 
 
 def prepare_home(s: Settings, model: str, base_url: str, context: int) -> Tuple[str, str]:
@@ -1213,7 +1218,8 @@ def prepare_home(s: Settings, model: str, base_url: str, context: int) -> Tuple[
         cua, model=model, base_url=base_url, effort=s.effort, catalog_path="", api_key_env=s.api_key_env,
         allow_shell=s.allow_shell, idle_timeout_ms=s.idle_timeout * 1000)
     home = os.path.join(homes, hashlib.sha1(key_src.encode()).hexdigest()[:12])
-    os.makedirs(home, exist_ok=True)
+    os.makedirs(home, mode=0o700, exist_ok=True)
+    os.chmod(home, 0o700)
     catalog = os.path.join(home, "catalog.json")
     _write_atomic(catalog, catalog_text)
     _write_atomic(os.path.join(home, "config.toml"), render_codex_config(
