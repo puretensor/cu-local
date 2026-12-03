@@ -37,7 +37,7 @@ import urllib.parse
 import uuid
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
-__version__ = "1.1.32"
+__version__ = "1.1.33"
 
 # --------------------------------------------------------------------------- paths
 
@@ -1036,20 +1036,27 @@ class ShimHandler(http.server.BaseHTTPRequestHandler):
             self.send_header("Transfer-Encoding", "chunked")
             self.end_headers()
 
+            class ClientDisconnected(Exception):
+                pass
+
             def emit(evs: List[Dict[str, Any]]) -> None:
-                for e in evs:
-                    data = ("event: %s\ndata: %s\n\n" % (e["type"], json.dumps(e))).encode()
-                    self.wfile.write(b"%x\r\n%s\r\n" % (len(data), data))
-                self.wfile.flush()
+                try:
+                    for e in evs:
+                        data = ("event: %s\ndata: %s\n\n" % (e["type"], json.dumps(e))).encode()
+                        self.wfile.write(b"%x\r\n%s\r\n" % (len(data), data))
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError) as e:
+                    raise ClientDisconnected from e
+
             try:
-                emit(tr.start())
                 with resp:
+                    emit(tr.start())
                     for chunk in iter_sse(resp):
                         evs = tr.feed(chunk)
                         if evs:
                             emit(evs)
                 emit(tr.finish_events())
-            except (BrokenPipeError, ConnectionResetError):
+            except ClientDisconnected:
                 return
             except Exception as e:  # noqa: BLE001
                 with contextlib.suppress(Exception):
