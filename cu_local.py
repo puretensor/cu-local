@@ -15,6 +15,7 @@ import argparse
 import contextlib
 import glob
 import http.server
+import io
 import itertools
 import json
 import os
@@ -33,7 +34,7 @@ import urllib.parse
 import uuid
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
-__version__ = "1.1.18"
+__version__ = "1.1.19"
 
 # --------------------------------------------------------------------------- paths
 
@@ -870,40 +871,41 @@ class StreamTranslator:
 
 
 def iter_sse(resp: Any) -> Iterator[Dict[str, Any]]:
-    """Yield JSON payloads from an SSE (or single JSON) chat completion response."""
-    def read() -> bytes:
-        return resp.read1(65536) if hasattr(resp, "read1") else resp.read(65536)
+    """Yield complete SSE data events, or one non-streamed JSON completion."""
+    def decode(raw: str) -> Dict[str, Any]:
+        try:
+            payload = json.loads(raw)
+        except ValueError as e:
+            raise UpstreamError("invalid upstream JSON payload") from e
+        if not isinstance(payload, dict):
+            raise UpstreamError("expected an upstream JSON object")
+        return payload
 
-    buf = read()
-    if buf.lstrip().startswith(b"{"):
-        # The server ignored stream=true and sent one JSON body.
-        rest = resp.read()
-        with contextlib.suppress(ValueError):
-            yield json.loads(buf + rest)
-        return
-    while True:
-        while b"\n" in buf:
-            line, buf = buf.split(b"\n", 1)
-            line = line.strip()
-            if not line.startswith(b"data:"):
-                continue
-            payload = line[5:].strip()
-            if payload == b"[DONE]":
-                return
-            try:
-                yield json.loads(payload)
-            except ValueError:
-                continue
-        chunk = read()
-        if not chunk:
-            break
-        buf += chunk
-    tail = buf.strip()
-    if tail.startswith(b"data:"):
-        tail = tail[5:].strip()
-    if tail.startswith(b"{"):
-        with contextlib.suppress(ValueError):
-            yield json.loads(tail)
+    # Universal newlines cover CR, LF and CRLF, even across transport reads.
+    lines = io.TextIOWrapper(resp, encoding="utf-8-sig", newline=None)
+    fields: List[str] = []
+    first = True
+    try:
+        for line in lines:
+            line = line.rstrip("\n")
+            if first and line.strip():
+                if line.lstrip().startswith("{"):
+                    yield decode(line + "\n" + lines.read())
+                    return
+                first = False
+            if line.startswith("data:"):
+                fields.append(line[5:].lstrip(" "))
+            elif not line and fields:
+                raw = "\n".join(fields)
+                fields.clear()
+                if raw.strip() == "[DONE]":
+                    return
+                if raw.strip():
+                    yield decode(raw)
+        if fields:
+            raise UpstreamError("unterminated upstream SSE event")
+    finally:
+        lines.detach()  # The caller owns the HTTP response.
 
 
 class ShimServer(http.server.ThreadingHTTPServer):
