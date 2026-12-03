@@ -351,10 +351,12 @@ class ReviewRegressionTests(unittest.TestCase):
                 code, data = cu.http_json("http://127.0.0.1:%d/v1/responses" % shim.server_address[1], {"model": "m", "input": "hi"}, timeout=5)
                 self.assertEqual(code, 401)
                 self.assertNotIn("SECRETKEY123456", json.dumps(data))
-                self.assertNotIn("SECRETKEY123456", open(log.name).read())
+                self.assertNotIn("SECRETKEY123456", log.read())
             finally:
                 shim.shutdown()
+                shim.server_close()
                 up.shutdown()
+                up.server_close()
 
     def test_iter_sse_plain_json_body(self):
         import io
@@ -439,7 +441,9 @@ class ShimServerTests(unittest.TestCase):
             self.assertTrue(sent["stream"])
         finally:
             shim.shutdown()
+            shim.server_close()
             up.shutdown()
+            up.server_close()
 
     def test_models_with_query_string(self):
         up = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeChat)
@@ -455,7 +459,9 @@ class ShimServerTests(unittest.TestCase):
             self.assertTrue(data["ok"])
         finally:
             shim.shutdown()
+            shim.server_close()
             up.shutdown()
+            up.server_close()
 
     def test_non_stream_request(self):
         up = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeChat)
@@ -469,7 +475,9 @@ class ShimServerTests(unittest.TestCase):
             self.assertEqual(data["usage"]["input_tokens"], 100)
         finally:
             shim.shutdown()
+            shim.server_close()
             up.shutdown()
+            up.server_close()
 
 
 class HomeTests(unittest.TestCase):

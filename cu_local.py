@@ -37,7 +37,7 @@ import urllib.parse
 import uuid
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
-__version__ = "1.1.37"
+__version__ = "1.1.38"
 
 # --------------------------------------------------------------------------- paths
 
@@ -350,7 +350,8 @@ def http_json(url: str, body: Optional[Dict[str, Any]] = None, timeout: float = 
             raw = r.read()
             code = r.status
     except urllib.error.HTTPError as e:
-        raw, code = e.read(), e.code
+        with e:
+            raw, code = e.read(), e.code
     try:
         return code, json.loads(raw.decode("utf-8", "replace"))
     except ValueError:
@@ -1041,7 +1042,8 @@ class ShimHandler(http.server.BaseHTTPRequestHandler):
         try:
             resp = open_endpoint(up, timeout=self.server.timeout)
         except urllib.error.HTTPError as e:
-            body = self._redact(e.read().decode("utf-8", "replace"))
+            with e:
+                body = self._redact(e.read().decode("utf-8", "replace"))
             self.log_message("upstream HTTP %s", e.code)
             return self._send_json(e.code, {"error": {"message": "upstream: " + body[:2000], "type": "upstream_error"}})
         except Exception as e:  # noqa: BLE001
@@ -1326,19 +1328,27 @@ def cmd_run(ns: argparse.Namespace, extra: List[str]) -> int:
     model, ctx = resolve_model(s)
     context = int(s.context or ctx or 131072)
     s.shim_mode = decide_shim(s, model)
-    shim = None
-    base_url = s.endpoint
-    if s.shim_mode == "shim":
-        shim = start_shim(s.endpoint, text_only=s.text_only, replay_reasoning=s.replay_reasoning,
-                          api_key=s.api_key, log=os.path.join(STATE, "shim.log"), timeout=s.idle_timeout)
-        base_url = "http://127.0.0.1:%d/v1" % shim.server_address[1]
-    home, work = prepare_home(s, model, base_url, context)
-    if screen_locked():
-        info("warning: the screen is locked, so Computer Use will not see any window until you unlock it")
-    env = dict(os.environ, CODEX_HOME=home)
-    argv = [codex, "exec", "--skip-git-repo-check", "-C", ns.cwd or work] + extra + [ns.task]
-    if ns.verbose:
-        info("model=%s context=%d mode=%s text_only=%s" % (model, context, s.shim_mode, s.text_only))
+    with contextlib.ExitStack() as resources:
+        base_url = s.endpoint
+        if s.shim_mode == "shim":
+            shim = start_shim(s.endpoint, text_only=s.text_only, replay_reasoning=s.replay_reasoning,
+                              api_key=s.api_key, log=os.path.join(STATE, "shim.log"), timeout=s.idle_timeout)
+            resources.enter_context(shim)
+            resources.callback(shim.shutdown)
+            base_url = "http://127.0.0.1:%d/v1" % shim.server_address[1]
+        home, work = prepare_home(s, model, base_url, context)
+        if s.shim_mode == "shim":
+            resources.callback(shutil.rmtree, home, ignore_errors=True)
+        if screen_locked():
+            info("warning: the screen is locked, so Computer Use will not see any window until you unlock it")
+        env = dict(os.environ, CODEX_HOME=home)
+        argv = [codex, "exec", "--skip-git-repo-check", "-C", ns.cwd or work] + extra + [ns.task]
+        if ns.verbose:
+            info("model=%s context=%d mode=%s text_only=%s" % (model, context, s.shim_mode, s.text_only))
+        return _run_codex(argv, env)
+
+
+def _run_codex(argv: List[str], env: Dict[str, str]) -> int:
     proc = subprocess.Popen(argv, env=env)
 
     def forward(signum: int, _frame: Any) -> None:
@@ -1362,10 +1372,6 @@ def cmd_run(ns: argparse.Namespace, extra: List[str]) -> int:
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait()
-        if shim:
-            shim.shutdown()
-            # Shim homes embed a one-off port; they are never reused.
-            shutil.rmtree(home, ignore_errors=True)
     return 128 - rc if rc < 0 else rc
 
 
@@ -1378,7 +1384,10 @@ def cmd_shim(ns: argparse.Namespace) -> int:
         while True:
             time.sleep(3600)
     except KeyboardInterrupt:
+        pass
+    finally:
         srv.shutdown()
+        srv.server_close()
     return 0
 
 
