@@ -26,6 +26,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -34,7 +35,7 @@ import urllib.parse
 import uuid
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
-__version__ = "1.1.20"
+__version__ = "1.1.21"
 
 # --------------------------------------------------------------------------- paths
 
@@ -1486,8 +1487,14 @@ def cmd_bench(ns: argparse.Namespace, extra: List[str]) -> int:
         if t not in BENCH_TASKS:
             die("unknown task %s (choose from %s)" % (t, ", ".join(BENCH_TASKS)))
     # A visible folder: hidden paths (~/.cu-local) make Save dialogs needlessly hard.
-    root = os.path.join(os.path.expanduser(ns.out), time.strftime("%Y%m%d-%H%M%S"))
-    os.makedirs(root, exist_ok=True)
+    parent = os.path.realpath(os.path.expanduser(ns.out))
+    os.makedirs(parent, exist_ok=True)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    root = os.path.join(parent, stamp)
+    try:
+        os.mkdir(root, 0o700)
+    except FileExistsError:
+        root = tempfile.mkdtemp(prefix=stamp + "-", dir=parent)
     me = os.path.abspath(sys.argv[0])
     results = []
     open_apps = [a for a in BENCH_APPS if _running(a)]
