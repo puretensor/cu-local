@@ -33,7 +33,7 @@ import urllib.parse
 import uuid
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
-__version__ = "1.1.16"
+__version__ = "1.1.17"
 
 # --------------------------------------------------------------------------- paths
 
@@ -915,7 +915,7 @@ class ShimHandler(http.server.BaseHTTPRequestHandler):
         """Remove credentials from upstream text before it is logged or returned."""
         secrets = [self.server.api_key or "", (self.headers.get("Authorization") or "").replace("Bearer ", "")]
         for sec in secrets:
-            if len(sec) >= 8:
+            if sec:
                 text = text.replace(sec, "[redacted]")
         return re.sub(r"(?i)(bearer\s+|api[_-]?key[\"'=: ]+)[A-Za-z0-9._\-]{8,}", r"\1[redacted]", text)
 
@@ -937,7 +937,7 @@ class ShimHandler(http.server.BaseHTTPRequestHandler):
                 with open_endpoint(req, timeout=30) as r:
                     return self._send_json(r.status, json.loads(r.read()))
             except Exception as e:  # noqa: BLE001
-                return self._send_json(502, {"error": {"message": "upstream /models failed: %s" % e}})
+                return self._send_json(502, {"error": {"message": "upstream /models failed: %s" % self._redact(str(e))}})
         if self._path() in ("", "/health", "/v1"):
             return self._send_json(200, {"ok": True, "shim": __version__, "upstream": self.server.upstream})
         self._send_json(404, {"error": {"message": "not found"}})
@@ -961,7 +961,7 @@ class ShimHandler(http.server.BaseHTTPRequestHandler):
             self.log_message("upstream HTTP %s", e.code)
             return self._send_json(e.code, {"error": {"message": "upstream: " + body[:2000], "type": "upstream_error"}})
         except Exception as e:  # noqa: BLE001
-            return self._send_json(502, {"error": {"message": "upstream unreachable: %s" % e}})
+            return self._send_json(502, {"error": {"message": "upstream unreachable: %s" % self._redact(str(e))}})
         tr = StreamTranslator(chat.get("model") or "", names)
         if req.get("stream", True):
             self.send_response(200)
@@ -988,7 +988,7 @@ class ShimHandler(http.server.BaseHTTPRequestHandler):
             except Exception as e:  # noqa: BLE001
                 with contextlib.suppress(Exception):
                     emit([tr._ev("response.failed", response=dict(tr._response("failed"),
-                                                                   error={"code": "server_error", "message": str(e)}))])
+                                                                   error={"code": "server_error", "message": self._redact(str(e))}))])
             with contextlib.suppress(Exception):
                 self.wfile.write(b"0\r\n\r\n")
                 self.wfile.flush()
@@ -997,8 +997,9 @@ class ShimHandler(http.server.BaseHTTPRequestHandler):
                 with resp:
                     for chunk in iter_sse(resp):
                         tr.feed(chunk)
-            except UpstreamError as e:
-                return self._send_json(502, {"error": {"message": "upstream: %s" % e, "type": "upstream_error"}})
+            except Exception as e:
+                return self._send_json(502, {"error": {"message": "upstream: " + self._redact(str(e)),
+                                                       "type": "upstream_error"}})
             evs = tr.finish_events()
             self._send_json(200, evs[-1]["response"])
 
