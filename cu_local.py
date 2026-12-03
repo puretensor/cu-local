@@ -37,7 +37,7 @@ import urllib.parse
 import uuid
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
-__version__ = "1.1.34"
+__version__ = "1.1.35"
 
 # --------------------------------------------------------------------------- paths
 
@@ -85,6 +85,10 @@ def codex_binary() -> str:
     if explicit:
         return explicit
     return os.path.join(APP, "Contents/Resources/codex-cli/bin/codex")
+
+
+def executable_file(path: str) -> bool:
+    return os.path.isfile(path) and os.access(path, os.X_OK)
 
 
 def load_user_config() -> Dict[str, Any]:
@@ -1300,8 +1304,8 @@ def decide_shim(s: Settings, model: str) -> str:
 def cmd_run(ns: argparse.Namespace, extra: List[str]) -> int:
     s = Settings(ns)
     codex = codex_binary()
-    if not os.path.exists(codex):
-        die("Codex not found at %s. Install the ChatGPT desktop app (with Codex) or set CU_CODEX." % codex)
+    if not executable_file(codex):
+        die("Codex missing or not executable at %s. Install the ChatGPT desktop app (with Codex) or set CU_CODEX." % codex)
     model, ctx = resolve_model(s)
     context = int(s.context or ctx or 131072)
     s.shim_mode = decide_shim(s, model)
@@ -1389,7 +1393,8 @@ def cmd_doctor(ns: argparse.Namespace) -> int:
         row(None, "macOS", "not macOS (%s): only endpoint checks are meaningful here" % sys.platform)
     row(sys.version_info >= (3, 9), "python3", sys.version.split()[0])
     codex = codex_binary()
-    row(os.path.exists(codex), "Codex in ChatGPT.app", codex if os.path.exists(codex) else "not found: install ChatGPT.app")
+    ready = executable_file(codex)
+    row(ready, "Codex in ChatGPT.app", codex if ready else "missing or not executable: %s" % codex)
     try:
         man = find_plugin_manifest()
         load_cua_server(man)
