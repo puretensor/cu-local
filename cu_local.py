@@ -32,7 +32,7 @@ import urllib.request
 import uuid
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
-__version__ = "1.1.12"
+__version__ = "1.1.13"
 
 # --------------------------------------------------------------------------- paths
 
@@ -675,7 +675,7 @@ class StreamTranslator:
                 self._ev("response.in_progress", response=self._response("in_progress"))]
 
     # -- item lifecycle
-    def _close_open(self) -> List[Dict[str, Any]]:
+    def _close_open(self, status: str = "completed") -> List[Dict[str, Any]]:
         ev: List[Dict[str, Any]] = []
         if self.open_kind == "reasoning" and self.reasoning is not None:
             it = self.reasoning
@@ -688,7 +688,7 @@ class StreamTranslator:
             it = self.message
             idx = self.output.index(it)
             part = it["content"][0]
-            it["status"] = "completed"
+            it["status"] = status
             ev.append(self._ev("response.output_text.done", item_id=it["id"], output_index=idx, content_index=0, text=part["text"]))
             ev.append(self._ev("response.content_part.done", item_id=it["id"], output_index=idx, content_index=0, part=part))
             ev.append(self._ev("response.output_item.done", output_index=idx, item=it))
@@ -793,8 +793,9 @@ class StreamTranslator:
         return ev
 
     def finish_events(self) -> List[Dict[str, Any]]:
-        ev = self._close_open()
-        truncated = self.finish in (None, "length")
+        reasons = {None: "upstream_ended", "length": "max_output_tokens", "content_filter": "content_filter"}
+        truncated = self.finish in reasons
+        ev = self._close_open("incomplete" if truncated else "completed")
         for it in self.calls.values():
             it["status"] = "incomplete" if truncated else "completed"
             if not it["arguments"] and not truncated:
@@ -807,9 +808,9 @@ class StreamTranslator:
             resp = self._response("failed")
             resp["error"] = {"code": "server_error", "message": "upstream stream ended without any output"}
             ev.append(self._ev("response.failed", response=resp))
-        elif self.finish == "length" or self.finish is None:
+        elif truncated:
             resp = self._response("incomplete")
-            resp["incomplete_details"] = {"reason": "max_output_tokens" if self.finish == "length" else "upstream_ended"}
+            resp["incomplete_details"] = {"reason": reasons[self.finish]}
             ev.append(self._ev("response.incomplete", response=resp))
         else:
             ev.append(self._ev("response.completed", response=self._response("completed")))
