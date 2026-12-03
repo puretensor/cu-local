@@ -19,6 +19,7 @@ import itertools
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import socket
@@ -31,7 +32,7 @@ import urllib.request
 import uuid
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
-__version__ = "1.1.7"
+__version__ = "1.1.8"
 
 # --------------------------------------------------------------------------- paths
 
@@ -1076,21 +1077,23 @@ def probe_chat(base_url: str, model: str, api_key: Optional[str] = None, image: 
 # --------------------------------------------------------------------------- run
 
 class Settings:
-    def __init__(self, ns: argparse.Namespace):
+    def __init__(self, ns: argparse.Namespace, *, require_endpoint: bool = True):
         cfg = load_user_config()
         self.endpoint = (getattr(ns, "endpoint", None) or os.environ.get("CU_ENDPOINT") or cfg.get("endpoint") or "").rstrip("/")
-        self.model = getattr(ns, "model", None) or os.environ.get("CU_MODEL") or cfg.get("model")
-        self.api_key_env = getattr(ns, "api_key_env", None) or cfg.get("api_key_env")
-        self.shim = getattr(ns, "shim", None) or cfg.get("shim") or "auto"
-        self.text_only = bool(getattr(ns, "text_only", False) or cfg.get("text_only"))
-        self.context = getattr(ns, "context", None) or cfg.get("context")
+        endpoint_cfg = cfg if self.endpoint == (cfg.get("endpoint") or "").rstrip("/") else {}
+        self.model = getattr(ns, "model", None) or os.environ.get("CU_MODEL") or endpoint_cfg.get("model")
+        self.api_key_env = getattr(ns, "api_key_env", None) or endpoint_cfg.get("api_key_env")
+        profile = endpoint_cfg if self.model == endpoint_cfg.get("model") else {}
+        self.shim = getattr(ns, "shim", None) or profile.get("shim") or "auto"
+        self.text_only = bool(getattr(ns, "text_only", False) or profile.get("text_only"))
+        self.context = getattr(ns, "context", None) or profile.get("context")
         self.effort = getattr(ns, "effort", None) or cfg.get("effort") or "low"
         self.allow_shell = bool(getattr(ns, "allow_shell", False))
         self.replay_reasoning = bool(getattr(ns, "replay_reasoning", False) or cfg.get("replay_reasoning"))
         self.idle_timeout = int(getattr(ns, "idle_timeout", None) or cfg.get("idle_timeout") or 600)
-        if not self.endpoint:
+        if require_endpoint and not self.endpoint:
             die("no endpoint. Pass --endpoint http://host:port/v1 or run: cu-local doctor --endpoint URL --save")
-        if not self.endpoint.endswith("/v1"):
+        if self.endpoint and not self.endpoint.endswith("/v1"):
             info("note: endpoint does not end in /v1 (%s); using it as given" % self.endpoint)
 
     @property
@@ -1282,9 +1285,8 @@ def cmd_doctor(ns: argparse.Namespace) -> int:
     except (OSError, ValueError) as e:
         row(False, "Codex model profile", str(e))
 
-    endpoint = (ns.endpoint or os.environ.get("CU_ENDPOINT") or load_user_config().get("endpoint") or "").rstrip("/")
-    key_env = ns.api_key_env or load_user_config().get("api_key_env")
-    key = os.environ.get(key_env) if key_env else None
+    settings = Settings(ns, require_endpoint=False)
+    endpoint, key = settings.endpoint, settings.api_key
     print("\nEndpoint %s" % (endpoint or "(none)"))
     if not endpoint:
         row(False, "endpoint", "pass --endpoint http://host:port/v1")
@@ -1295,7 +1297,7 @@ def cmd_doctor(ns: argparse.Namespace) -> int:
     except Exception as e:  # noqa: BLE001
         row(False, "GET /models", str(e))
         return 1
-    model = ns.model or load_user_config().get("model") or models[0]["id"]
+    model = settings.model or models[0]["id"]
     ctx = detect_context(models, model)
     row(True if ctx and ctx >= 32768 else None, "context window",
         "%s tokens%s" % (ctx or "unknown", "" if (ctx or 0) >= 32768 else ": cu-local needs >= 32k (use --context)"))
@@ -1315,16 +1317,23 @@ def cmd_doctor(ns: argparse.Namespace) -> int:
     if mode == "shim" and not pc.get("ok"):
         fatal = True
 
-    print("\nRecommended: cu-local run --endpoint %s --model %s%s%s \"<task>\"" % (
-        endpoint, model, " --shim on" if mode == "shim" else "", "" if vision else " --text-only"))
+    flags = ["--endpoint", endpoint, "--model", model]
+    if settings.api_key_env:
+        flags.extend(["--api-key-env", settings.api_key_env])
+    if mode == "shim":
+        flags.extend(["--shim", "on"])
+    if not vision:
+        flags.append("--text-only")
+    print('\nRecommended: cu-local run %s "<task>"' % shlex.join(flags))
     if ns.save:
         cfg = load_user_config()
         cfg.update({"endpoint": endpoint, "model": model, "shim": "on" if mode == "shim" else "off",
                     "text_only": not vision})
-        if ns.api_key_env:
-            cfg["api_key_env"] = ns.api_key_env
-        if ctx:
-            cfg["context"] = ctx
+        for field, value in (("api_key_env", settings.api_key_env), ("context", ctx or settings.context)):
+            if value is None:
+                cfg.pop(field, None)
+            else:
+                cfg[field] = value
         save_user_config(cfg)
         print("Saved to %s" % USER_CONFIG)
     print("\n%s" % ("All checks passed." if not fatal else "Some checks failed (see ✗ above)."))
