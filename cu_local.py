@@ -33,7 +33,7 @@ import urllib.parse
 import uuid
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
-__version__ = "1.1.17"
+__version__ = "1.1.18"
 
 # --------------------------------------------------------------------------- paths
 
@@ -430,15 +430,44 @@ def flatten_schema(schema: Dict[str, Any]) -> Dict[str, Any]:
     keys = [k for k in ("oneOf", "anyOf", "allOf") if isinstance(schema.get(k), list)]
     if not keys:
         return schema
+    def refers_to_removed_branch(value: Any) -> bool:
+        if isinstance(value, dict):
+            ref = value.get("$ref")
+            if isinstance(ref, str) and ref.startswith("#/") and ref[2:].split("/", 1)[0] in keys:
+                return True
+            return any(refers_to_removed_branch(v) for v in value.values())
+        return isinstance(value, list) and any(refers_to_removed_branch(v) for v in value)
+
     out = {k: v for k, v in schema.items() if k not in ("oneOf", "anyOf", "allOf")}
     props = dict(out.get("properties") or {})
     required = set(out.get("required") or [])
     for k in keys:
-        branches = [flatten_schema(b) for b in schema[k] if isinstance(b, dict)]
+        branches = [flatten_schema(b) if isinstance(b, dict) else {} for b in schema[k] if b is not False]
         reqs = [set(b.get("required") or []) for b in branches]
-        for b in branches:
-            for name, sub in (b.get("properties") or {}).items():
-                props.setdefault(name, sub)
+        names = {name for b in branches for name in b.get("properties", {})}
+        for name in sorted(names - props.keys()):
+            distinct = {}
+            for b in branches:
+                if name in b.get("properties", {}):
+                    sub = b["properties"][name]
+                elif k == "allOf":
+                    # Ignoring unnamed branch constraints can only loosen the intersection.
+                    continue
+                else:
+                    sub = True if b.get("patternProperties") else b.get("additionalProperties", True)
+                if refers_to_removed_branch(sub):
+                    sub = {}
+                distinct.setdefault(json.dumps(sub, sort_keys=True), sub)
+            variants = list(distinct.values())
+            if k == "allOf":
+                # Any one conjunct is a safe approximation of the intersection.
+                props[name] = next((v for v in variants if v is not True and v != {}), {})
+            elif len(variants) == 1:
+                props[name] = variants[0]
+            elif True in variants or {} in variants:
+                props[name] = {}
+            else:
+                props[name] = {"anyOf": variants}
         if reqs:
             required |= set.union(*reqs) if k == "allOf" else set.intersection(*reqs)
     out["type"] = "object"
