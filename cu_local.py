@@ -36,7 +36,7 @@ import urllib.parse
 import uuid
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
-__version__ = "1.1.27"
+__version__ = "1.1.28"
 
 # --------------------------------------------------------------------------- paths
 
@@ -1341,12 +1341,10 @@ def _mark(ok: Optional[bool]) -> str:
 
 
 def cmd_doctor(ns: argparse.Namespace) -> int:
-    rows: List[Tuple[Optional[bool], str, str]] = []
     fatal = False
 
     def row(ok: Optional[bool], what: str, detail: str = "") -> None:
         nonlocal fatal
-        rows.append((ok, what, detail))
         print("  %s %-34s %s" % (_mark(ok), what, detail))
         if ok is False:
             fatal = True
@@ -1407,8 +1405,10 @@ def cmd_doctor(ns: argparse.Namespace) -> int:
     pi = probe_chat(endpoint, model, key, image=True)
     vision = bool(pi.get("ok"))
     row(True if vision else None, "image input", "ok" if vision else "no vision: will run --text-only")
+
     if mode == "shim" and not pc.get("ok"):
-        fatal = True
+        print("\nBoth endpoint tool checks failed. Check the server settings and retry.")
+        return 1
 
     flags = ["--endpoint", endpoint, "--model", model]
     if settings.api_key_env:
