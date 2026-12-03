@@ -32,7 +32,7 @@ import urllib.request
 import uuid
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
-__version__ = "1.1.11"
+__version__ = "1.1.12"
 
 # --------------------------------------------------------------------------- paths
 
@@ -1377,11 +1377,16 @@ def bench_verify(task: str, d: str, last: str, token: str) -> bool:
     if task == "finder":
         return os.path.isdir(os.path.join(d, "renamed")) and not os.path.exists(os.path.join(d, "made"))
     if task == "calculator":
-        return "441052127" in re.sub(r"[^0-9]", "", last)
+        answer = last.strip()
+        groups = (("441", "052", "127"), ("44", "10", "52", "127"))
+        return answer == "441052127" or any(
+            answer == sep.join(parts) for parts in groups for sep in (",", ".", " ", "\u00a0", "\u202f", "'", "’")
+        )
     if task == "textedit":
         with contextlib.suppress(OSError):
             with open(os.path.join(d, "bench.txt"), errors="replace") as f:
-                return ("cu-local bench %s" % token) in f.read()
+                line = "cu-local bench %s" % token
+                return f.read() in (line, line + "\n")
     return False
 
 
