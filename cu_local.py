@@ -32,7 +32,7 @@ import urllib.request
 import uuid
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
-__version__ = "1.1.13"
+__version__ = "1.1.14"
 
 # --------------------------------------------------------------------------- paths
 
@@ -334,7 +334,10 @@ def list_models(base_url: str, api_key: Optional[str] = None) -> List[Dict[str, 
     code, data = http_json(base_url.rstrip("/") + "/models", timeout=15, api_key=api_key)
     if code != 200 or not isinstance(data, dict):
         raise RuntimeError("GET %s/models returned %s" % (base_url, code))
-    return [m for m in data.get("data", []) if isinstance(m, dict)]
+    entries = data.get("data")
+    if not isinstance(entries, list):
+        raise ValueError("invalid /models response: expected a data array")
+    return [m for m in entries if isinstance(m, dict) and isinstance(m.get("id"), str) and m["id"].strip()]
 
 
 def detect_context(models: List[Dict[str, Any]], model: str) -> Optional[int]:
@@ -1316,6 +1319,9 @@ def cmd_doctor(ns: argparse.Namespace) -> int:
         row(True, "GET /models", ", ".join(m["id"] for m in models[:4]))
     except Exception as e:  # noqa: BLE001
         row(False, "GET /models", str(e))
+        return 1
+    if not models and not settings.model:
+        row(False, "model", "no model IDs advertised: pass --model")
         return 1
     model = settings.model or models[0]["id"]
     ctx = detect_context(models, model)
