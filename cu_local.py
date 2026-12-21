@@ -13,7 +13,6 @@ Python 3.9+, standard library only.  https://github.com/puretensor/cu-local
 """
 import argparse
 import contextlib
-import fcntl
 import glob
 import hashlib
 import http.server
@@ -38,7 +37,7 @@ import urllib.parse
 import uuid
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
-__version__ = "1.1.41"
+__version__ = "1.1.42"
 
 # --------------------------------------------------------------------------- paths
 
@@ -110,7 +109,11 @@ def edit_user_config() -> Iterator[Dict[str, Any]]:
     os.makedirs(STATE, exist_ok=True)
     # Lock a stable inode. The config inode itself changes at each atomic replace.
     with open(USER_CONFIG + ".lock", "a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        # Windows has no fcntl, and some network file systems cannot lock. Then two commands that save at the same
+        # moment can lose one of the changes, which is better than not running.
+        with contextlib.suppress(ImportError, OSError):
+            import fcntl
+            fcntl.flock(lock, fcntl.LOCK_EX)
         cfg = load_user_config()
         yield cfg
         _write_atomic(USER_CONFIG, json.dumps(cfg, indent=2, sort_keys=True))
@@ -140,14 +143,15 @@ def load_cua_server(manifest_path: str) -> Dict[str, Any]:
 
 
 def pick_profile(models: List[Dict[str, Any]], preferred: Iterable[str] = PREFERRED_PROFILES) -> Dict[str, Any]:
-    usable = [m for m in models if isinstance(m, dict) and m.get("tool_mode")
+    usable = [m for m in models if isinstance(m, dict)
               and (m.get("base_instructions") or isinstance(m.get("model_messages"), dict) and m["model_messages"])]
     by_slug = {m.get("slug"): m for m in usable}
     for slug in preferred:
         if slug in by_slug:
             return by_slug[slug]
-    if usable:
-        return usable[0]
+    for m in usable:
+        if m.get("tool_mode"):  # which marks Codex's agent models; build_catalog_entry sets its own value
+            return m
     raise ValueError("no usable model profile in Codex's model cache")
 
 
@@ -341,8 +345,14 @@ class EndpointRedirectHandler(urllib.request.HTTPRedirectHandler):
         return redirected
 
 
+LOOPBACK = ("localhost", "127.0.0.1", "::1")
+
+
 def open_endpoint(req: urllib.request.Request, timeout: float) -> Any:
-    return urllib.request.build_opener(EndpointRedirectHandler()).open(req, timeout=timeout)
+    handlers: List[Any] = [EndpointRedirectHandler()]
+    if urllib.parse.urlsplit(req.full_url).hostname in LOOPBACK:
+        handlers.append(urllib.request.ProxyHandler({}))  # no proxy can reach a server on this machine
+    return urllib.request.build_opener(*handlers).open(req, timeout=timeout)
 
 
 def redact(text: str, *secrets: Optional[str]) -> str:
@@ -376,21 +386,32 @@ def http_json(url: str, body: Optional[Dict[str, Any]] = None, timeout: float = 
         return code, raw.decode("utf-8", "replace")
 
 
+def error_text(data: Any) -> str:
+    """What a server's error reply says, on one short line."""
+    if isinstance(data, dict):
+        data = data.get("error") or data.get("detail") or data.get("message") or data
+        if isinstance(data, dict):
+            data = data.get("message") or data
+    return " ".join(str(data).split())[:200]
+
+
 def list_models(base_url: str, api_key: Optional[str] = None) -> List[Dict[str, Any]]:
+    """The models a server lists. RuntimeError means that it answered with something else."""
     code, data = http_json(base_url.rstrip("/") + "/models", timeout=15, api_key=api_key)
-    if code != 200 or not isinstance(data, dict):
-        raise RuntimeError("GET %s/models returned %s" % (base_url, code))
-    entries = data.get("data")
+    if code != 200:
+        raise RuntimeError("GET %s/models returned %s: %s" % (base_url, code, error_text(data)))
+    entries = data.get("data", data) if isinstance(data, dict) else data
+    if entries is None:
+        entries = []  # Ollama before 0.40.16, when it has no models
     if not isinstance(entries, list):
-        raise ValueError("invalid /models response: expected a data array")
+        raise RuntimeError("GET %s/models returned no list of models" % base_url)
     return [m for m in entries if isinstance(m, dict) and isinstance(m.get("id"), str) and m["id"].strip()]
 
 
 def detect_context(models: List[Dict[str, Any]], model: str) -> Optional[int]:
     """Serving context window as advertised by /v1/models (vLLM, SGLang, llama.cpp, LM Studio)."""
-    for m in models:
-        if m.get("id") != model:
-            continue
+    # A server that lists one model answers any name with it, or refuses the name.
+    for m in [m for m in models if m.get("id") == model] or (models if len(models) == 1 else []):
         meta = m.get("meta") or {}
         # Serving limits first; llama.cpp's n_ctx_train is only the training length.
         for v in (m.get("max_model_len"), m.get("context_length"), m.get("context_window"),
@@ -1173,7 +1194,7 @@ class ShimHandler(http.server.BaseHTTPRequestHandler):
         """Browsers send Origin with every POST. A page on another site must not spend the user's API key."""
         origin = self.headers.get("Origin")
         with contextlib.suppress(ValueError):
-            return origin is not None and urllib.parse.urlsplit(origin).hostname not in ("localhost", "127.0.0.1", "::1")
+            return origin is not None and urllib.parse.urlsplit(origin).hostname not in LOOPBACK
         return True
 
     def _path(self) -> str:
@@ -1309,22 +1330,23 @@ def solid_png(size: int, rgb: Tuple[int, int, int]) -> str:
 
 
 def probe_responses(base_url: str, model: str, api_key: Optional[str] = None,
-                    timeout: float = 120, attempts: int = 2) -> Dict[str, Any]:
+                    timeout: float = 120, attempts: int = 2, effort: str = "low") -> Dict[str, Any]:
     """Can this endpoint serve Codex natively? Needs /v1/responses AND namespaced tool calls.
 
     A model can decline to call the tool once, so a negative result is retried.
     """
     res: Dict[str, Any] = {}
     for _ in range(max(1, attempts)):
-        res = _probe_responses_once(base_url, model, api_key, timeout)
+        res = _probe_responses_once(base_url, model, api_key, timeout, effort)
         if res.get("ok") or str(res.get("reason", "")).startswith(("HTTP", "unreachable", "no answer")):
             break
     return res
 
 
-def _probe_responses_once(base_url: str, model: str, api_key: Optional[str], timeout: float) -> Dict[str, Any]:
+def _probe_responses_once(base_url: str, model: str, api_key: Optional[str], timeout: float, effort: str) -> Dict[str, Any]:
     body = {
         "model": model, "stream": False, "max_output_tokens": 256, "store": False,
+        "reasoning": {"effort": effort},  # Codex sends one too, and some servers refuse it for some models
         "input": [{"type": "message", "role": "user", "content": [
             {"type": "input_text", "text": "Call the ping tool with value 42. Do not answer in text."}]}],
         "tools": [{"type": "namespace", "name": "mcp__probe", "description": "probe tools", "tools": [
@@ -1341,7 +1363,7 @@ def _probe_responses_once(base_url: str, model: str, api_key: Optional[str], tim
         return {"ok": False, "reason": "unreachable: %s" % e}
     dt = time.time() - t0
     if code != 200 or not isinstance(data, dict):
-        return {"ok": False, "reason": "HTTP %s" % code, "detail": str(data)[:300], "seconds": dt}
+        return {"ok": False, "reason": "HTTP %s" % code, "detail": error_text(data), "seconds": dt}
     calls = [o for o in data.get("output") or [] if isinstance(o, dict) and o.get("type") == "function_call"]
     kept = [c for c in calls if c.get("name") == "ping" and c.get("namespace") == "mcp__probe"]
     flat = [c for c in calls if c.get("name") == "mcp__probe__ping"]
@@ -1409,7 +1431,7 @@ def probe_chat(base_url: str, model: str, api_key: Optional[str] = None, image: 
         return {"ok": False, "reason": "unreachable: %s" % e}
     dt = time.time() - t0
     if code != 200 or not isinstance(data, dict):
-        return {"ok": False, "reason": "HTTP %s" % code, "detail": str(data)[:300], "seconds": dt}
+        return {"ok": False, "reason": "HTTP %s" % code, "detail": error_text(data), "seconds": dt}
     msg = ((data.get("choices") or [{}])[0].get("message")) or {}
     if image:
         ans = msg.get("content") or ""
@@ -1437,11 +1459,14 @@ class Settings:
         self.endpoint = (getattr(ns, "endpoint", None) or os.environ.get("CU_ENDPOINT") or cfg.get("endpoint") or "").rstrip("/")
         endpoint_cfg = cfg if self.endpoint == (cfg.get("endpoint") or "").rstrip("/") else {}
         self.model = getattr(ns, "model", None) or os.environ.get("CU_MODEL") or endpoint_cfg.get("model")
-        self.api_key_env = getattr(ns, "api_key_env", None) or endpoint_cfg.get("api_key_env")
+        key_env = getattr(ns, "api_key_env", None)  # '' means no key, also when a name is saved
+        self.api_key_env = (endpoint_cfg.get("api_key_env") if key_env is None else key_env) or None
         profile = endpoint_cfg if self.model == endpoint_cfg.get("model") else {}
         self.shim = getattr(ns, "shim", None) or profile.get("shim") or "auto"
-        self.text_only = bool(getattr(ns, "text_only", False) or profile.get("text_only"))
-        self.context = getattr(ns, "context", None) or profile.get("context")
+        text_only = getattr(ns, "text_only", None)
+        self.text_only = bool(profile.get("text_only") if text_only is None else text_only)
+        self.context_flag, self.context_saved = getattr(ns, "context", None), int(profile.get("context") or 0) or None
+        self.context = self.context_flag or self.context_saved
         self.effort = getattr(ns, "effort", None) or cfg.get("effort") or "low"
         self.allow_shell = bool(getattr(ns, "allow_shell", False))
         self.replay_reasoning = bool(getattr(ns, "replay_reasoning", False) or cfg.get("replay_reasoning"))
@@ -1507,11 +1532,16 @@ def prepare_home(s: Settings, model: str, base_url: str, context: int) -> Tuple[
         os.makedirs(home, mode=0o700, exist_ok=True)
         os.chmod(home, 0o700)
     catalog = os.path.join(home, "catalog.json")
-    _write_atomic(catalog, catalog_text)
-    _write_atomic(os.path.join(home, "config.toml"), render_codex_config(
-        cua, model=model, base_url=base_url, effort=s.effort, catalog_path=catalog,
-        api_key_env=s.api_key_env if s.shim_mode == "native" else None,
-        allow_shell=s.allow_shell, idle_timeout_ms=s.idle_timeout * 1000))
+    try:
+        _write_atomic(catalog, catalog_text)
+        _write_atomic(os.path.join(home, "config.toml"), render_codex_config(
+            cua, model=model, base_url=base_url, effort=s.effort, catalog_path=catalog,
+            api_key_env=s.api_key_env if s.shim_mode == "native" else None,
+            allow_shell=s.allow_shell, idle_timeout_ms=s.idle_timeout * 1000))
+    except BaseException:
+        if s.shim_mode == "shim":  # the caller never learns the name of this directory
+            shutil.rmtree(home, ignore_errors=True)
+        raise
     os.utime(home)
     _prune_homes(homes, keep=home)
     return home, work
@@ -1548,7 +1578,7 @@ def decide_shim(s: Settings, model: str) -> str:
         info("/responses gave no answer when probed within the last hour; using shim mode (--shim off tries it anyway)")
         return "shim"
     info("probing %s/responses (can take a few minutes; --shim on skips it)..." % s.endpoint)
-    outcome = probe_outcome(probe_responses(s.endpoint, model, s.api_key))
+    outcome = probe_outcome(probe_responses(s.endpoint, model, s.api_key, effort=s.effort))
     if outcome == "busy":
         info("native probe temporarily unavailable; using shim for this run")
         return "shim"
@@ -1570,7 +1600,13 @@ def cmd_run(ns: argparse.Namespace, extra: List[str]) -> int:
     if not executable_file(codex):
         die("Codex missing or not executable at %s. Install the ChatGPT desktop app (with Codex) or set CU_CODEX." % codex)
     model, ctx = resolve_model(s)
-    context = int(s.context or ctx or 131072)
+    # Without --context, take the smaller of what the server says now and what was saved: the server may have been
+    # restarted with less, and older llama.cpp lists the length the model was trained with.
+    context = int(s.context_flag or min((int(c) for c in (ctx, s.context_saved) if c), default=0))
+    if not context:
+        context = 131072
+        info("note: the server does not say how much context it has, so Codex is told %d tokens. Pass --context N "
+             "if it has less, or save it with: cu-local doctor --context N --save" % context)
     s.shim_mode = decide_shim(s, model)
     with contextlib.ExitStack() as resources:
         base_url = s.endpoint
@@ -1586,9 +1622,13 @@ def cmd_run(ns: argparse.Namespace, extra: List[str]) -> int:
         if screen_locked():
             info("warning: the screen is locked, so Computer Use will not see any window until you unlock it")
         env = dict(os.environ, CODEX_HOME=home)
+        bypass = env.get("NO_PROXY") or env.get("no_proxy") or ""
+        if "*" not in bypass:  # Codex would send requests for the shim on 127.0.0.1 to HTTP_PROXY, task and all
+            env["NO_PROXY"] = env["no_proxy"] = ",".join(filter(None, (bypass,) + LOOPBACK))
         if s.api_key:
             env[s.api_key_env] = s.api_key  # in native mode Codex reads the variable itself
-        argv = [codex, "exec", "--skip-git-repo-check", "-C", ns.cwd or work] + extra + [ns.task]
+        # "--", because an extra flag that takes several values (-i a.png) would take the task for one more.
+        argv = [codex, "exec", "--skip-git-repo-check", "-C", ns.cwd or work] + extra + ["--", ns.task]
         if ns.verbose:
             info("model=%s context=%d mode=%s text_only=%s" % (model, context, s.shim_mode, s.text_only))
         return _run_codex(argv, env)
@@ -1694,34 +1734,53 @@ def cmd_doctor(ns: argparse.Namespace) -> int:
     if not endpoint:
         row(False, "endpoint", "pass --endpoint http://host:port/v1")
         return 1
+
+    def why(probe: Dict[str, Any]) -> str:
+        return redact(": ".join(str(probe[k]) for k in ("reason", "detail") if probe.get(k)), key)
+
+    if settings.api_key_env:
+        row(True if key else None, "API key", "$%s%s%s" % (
+            settings.api_key_env, "" if key else " is not set", "" if ns.api_key_env else " (saved; --api-key-env '' for none)"))
     try:
         models = list_models(endpoint, key)
         row(True, "GET /models", ", ".join(m["id"] for m in models[:4]))
     except Exception as e:  # noqa: BLE001
-        row(False, "GET /models", str(e))
-        return 1
+        problem = redact(str(e), key)
+        if not settings.model or not isinstance(e, RuntimeError):
+            row(False, "GET /models", problem)
+            return 1
+        # The server answered, only not with a list. run does without it as long as it knows the model.
+        row(None, "GET /models", "%s -> going on with %s" % (problem, settings.model))
+        models = []
     if not models and not settings.model:
         row(False, "model", "no model IDs advertised: pass --model")
         return 1
     model = settings.model or models[0]["id"]
-    ctx = detect_context(models, model)
-    row(True if ctx and ctx >= 32768 else None, "context window",
-        "%s tokens%s" % (ctx or "unknown", "" if (ctx or 0) >= 32768 else ": cu-local needs >= 32k (use --context)"))
-    pr, pc = probe_responses(endpoint, model, key), None
+    if models and not {model, model + ":latest"} & {m["id"] for m in models}:
+        row(None, "model", "%s is not in the /models list%s" % (model, "" if ns.model else ": pass --model to change it"))
+    listed = detect_context(models, model)
+    ctx = settings.context_flag or listed or settings.context_saved
+    if ctx:
+        source = " (--context)" if settings.context_flag else "" if listed else " (saved)"
+        row(True if ctx >= 32768 else None, "context window",
+            "%d tokens%s%s" % (ctx, source, "" if ctx >= 32768 else ": cu-local needs >= 32k"))
+    else:
+        row(None, "context window", "the server does not say, so run assumes 131072: if it has less, pass --context N")
+    pr, pc = probe_responses(endpoint, model, key, effort=settings.effort), None
     if probe_outcome(pr) in ("slow", "busy"):
         # Overloaded, still loading the model, or a route that never works? Once chat works, ask again to find out.
         pc = probe_chat(endpoint, model, key)
         if pc.get("ok"):
-            pr = probe_responses(endpoint, model, key, timeout=60, attempts=1)
+            pr = probe_responses(endpoint, model, key, timeout=60, attempts=1, effort=settings.effort)
     if pr.get("ok"):
         row(True, "native /responses + tools", "%.1fs" % pr["seconds"])
         mode = "native"
     else:
-        row(None, "native /responses + tools", "%s -> will use the built-in shim" % pr.get("reason"))
+        row(None, "native /responses + tools", "%s -> will use the built-in shim" % why(pr))
         mode = "shim"
     pc = pc or probe_chat(endpoint, model, key)
     row(pc.get("ok") if mode == "shim" else (pc.get("ok") or None), "chat tool calling",
-        "%.1fs" % pc["seconds"] if pc.get("ok") else str(pc.get("reason") or pc.get("detail")))
+        "%.1fs" % pc["seconds"] if pc.get("ok") else why(pc))
     if mode == "shim" and not pc.get("ok"):
         print("\nBoth endpoint tool checks failed. Check the server settings and retry.")
         return 1
@@ -1731,27 +1790,30 @@ def cmd_doctor(ns: argparse.Namespace) -> int:
         checked = bool(probe_chat(endpoint, model, key).get("ok"))
         if checked:
             pi = probe_chat(endpoint, model, key, image=True, timeout=60)
-    why = pi.get("reason") or "it answered %r" % pi.get("answer")
+    problem = why(pi) or "it answered %r" % pi.get("answer")
     if checked:
         text_only = not pi.get("ok")
-        row(None if text_only else True, "image input", "no vision (%s): will run --text-only" % why if text_only else "ok")
+        row(None if text_only else True, "image input", "no vision (%s): will run --text-only" % problem if text_only else "ok")
     else:
         text_only = settings.text_only  # what is saved for this endpoint and model, if anything
         row(None, "image input", "%s: could not check, %s" % (
-            why, "keeping --text-only" if text_only else "images stay on (--text-only turns them off)"))
+            problem, "keeping --text-only" if text_only else "images stay on (--text-only turns them off)"))
 
     flags = ["--endpoint", endpoint, "--model", model]
-    if settings.api_key_env:
-        flags.extend(["--api-key-env", settings.api_key_env])
+    if settings.api_key_env or ns.api_key_env == "":
+        flags.extend(["--api-key-env", settings.api_key_env or ""])
     flags.extend(["--shim", "on" if mode == "shim" else "off"])
-    if text_only:
-        flags.append("--text-only")
+    # The command has to do what was checked here, also where something else is saved.
+    if text_only or settings.text_only:
+        flags.append("--text-only" if text_only else "--no-text-only")
+    if ctx != min((c for c in (listed, settings.context_saved) if c), default=None):
+        flags.extend(["--context", str(ctx)])
     print('\nRecommended: cu-local run %s "<task>"' % shlex.join(flags))
     if ns.save:
         with edit_user_config() as cfg:
             cfg.update({"endpoint": endpoint, "model": model, "shim": "on" if mode == "shim" else "off",
                         "text_only": text_only})
-            for field, value in (("api_key_env", settings.api_key_env), ("context", ctx or settings.context)):
+            for field, value in (("api_key_env", settings.api_key_env), ("context", ctx)):
                 if value is None:
                     cfg.pop(field, None)
                 else:
@@ -1883,11 +1945,13 @@ def cmd_bench(ns: argparse.Namespace, extra: List[str]) -> int:
             argv = [sys.executable, me, "run", "--task", prompt]
             for flag in ("endpoint", "model", "shim", "context", "effort", "api_key_env", "idle_timeout"):
                 v = getattr(ns, flag, None)
-                if v:
+                if v is not None:
                     argv += ["--" + flag.replace("_", "-"), str(v)]
-            for flag in ("text_only", "replay_reasoning", "allow_shell"):
+            for flag in ("replay_reasoning", "allow_shell"):
                 if getattr(ns, flag, False):
                     argv.append("--" + flag.replace("_", "-"))
+            if ns.text_only is not None:
+                argv.append("--text-only" if ns.text_only else "--no-text-only")
             argv += ["--", "--json", "-o", os.path.join(d, "last.txt")] + extra
             t0 = time.time()
             with open(os.path.join(d, "events.jsonl"), "w") as out, open(os.path.join(d, "stderr.txt"), "w") as err:
@@ -1951,14 +2015,16 @@ def cmd_bench(ns: argparse.Namespace, extra: List[str]) -> int:
 def add_endpoint_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--endpoint", help="OpenAI-compatible base URL, e.g. http://gpu-box:8000/v1 (env CU_ENDPOINT)")
     p.add_argument("--model", help="model id (default: first from /v1/models; env CU_MODEL)")
-    p.add_argument("--api-key-env", help="name of the env var holding the endpoint's API key, if any")
+    p.add_argument("--api-key-env", help="name of the env var holding the endpoint's API key ('' for none, even if one is saved)")
 
 
 def add_run_args(p: argparse.ArgumentParser) -> None:
     add_endpoint_args(p)
     p.add_argument("--shim", choices=["auto", "on", "off"], help="Responses->Chat shim (default auto: probe, then remember the answer)")
-    p.add_argument("--text-only", action="store_true", help="model has no vision; never send images")
-    p.add_argument("--context", type=int, help="context window to tell Codex (default: from /v1/models, else 131072)")
+    p.add_argument("--text-only", action=argparse.BooleanOptionalAction, default=None,
+                   help="model has no vision; never send images (--no-text-only overrides a saved --text-only)")
+    p.add_argument("--context", type=int, help="context window to tell Codex (default: what the server says or what is "
+                                               "saved, whichever is smaller; else 131072)")
     p.add_argument("--effort", choices=["none", "low", "medium", "high"],
                    help="reasoning effort (default low; none turns thinking off, which is fastest for UI work)")
     p.add_argument("--replay-reasoning", action="store_true", help="shim: send prior reasoning back as reasoning_content")
@@ -1985,6 +2051,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     p = sub.add_parser("doctor", help="check this Mac and an endpoint, recommend settings")
     add_endpoint_args(p)
+    p.add_argument("--context", type=int, help="context window of the server, if it does not say (Ollama does not)")
     p.add_argument("--save", action="store_true", help="save the endpoint and recommended settings as defaults")
 
     p = sub.add_parser("shim", help="serve the Responses->Chat shim standalone")

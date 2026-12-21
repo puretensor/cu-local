@@ -28,7 +28,7 @@ Codex tunes its prompts per model through catalog entries. cu-local clones the e
 | `tool_mode` | `direct` | `code_mode_only` needs OpenAI's runtime |
 | `supports_search_tool` | `false` | server-side `tool_search` is OpenAI-only, and vLLM rejects the payload |
 | `multi_agent_version`, `web_search_tool_type`, `apply_patch_tool_type` | removed | Codex rejects `null` for these |
-| `context_window`, `auto_compact_token_limit` | from `/v1/models` or `--context` | so Codex compacts before your server truncates |
+| `context_window`, `auto_compact_token_limit` | from `--context`, else the smaller of what `/v1/models` says and what `doctor --save` stored | so Codex compacts before your server truncates |
 | `truncation_policy.limit` | up to 10k tokens, or context/8 | caps a single accessibility-tree dump |
 | `input_modalities` | `["text"]` with `--text-only` | Codex then never sends screenshots |
 

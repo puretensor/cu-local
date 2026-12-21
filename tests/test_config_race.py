@@ -27,7 +27,7 @@ class ConfigRaceTests(unittest.TestCase):
         def select(endpoint):
             if "second" in endpoint:
                 second_started.set()
-            return cu.decide_shim(SimpleNamespace(endpoint=endpoint, shim="auto", api_key=None), "m")
+            return cu.decide_shim(SimpleNamespace(endpoint=endpoint, shim="auto", api_key=None, effort="low"), "m")
 
         with tempfile.TemporaryDirectory() as tmp, patch.object(cu, "STATE", tmp), patch.object(
             cu, "USER_CONFIG", str(Path(tmp, "config.json"))

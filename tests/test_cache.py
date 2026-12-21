@@ -11,7 +11,7 @@ from test_cu_local import cu
 
 class ProbeRetryTests(unittest.TestCase):
     def test_outage_does_not_pin_auto_mode_after_recovery(self):
-        settings = SimpleNamespace(endpoint="http://test.invalid/v1", shim="auto", api_key=None)
+        settings = SimpleNamespace(endpoint="http://test.invalid/v1", shim="auto", api_key=None, effort="low")
         with tempfile.TemporaryDirectory() as tmp, patch.object(cu, "STATE", tmp), patch.object(
             cu, "USER_CONFIG", str(Path(tmp, "config.json"))
         ), patch.object(cu, "probe_responses", side_effect=[
@@ -23,7 +23,7 @@ class ProbeRetryTests(unittest.TestCase):
             self.assertEqual(probe.call_count, 2)
 
     def test_transient_probe_detail_is_not_written_to_the_terminal(self):
-        settings = SimpleNamespace(endpoint="https://example.invalid/v1", shim="auto", api_key=None)
+        settings = SimpleNamespace(endpoint="https://example.invalid/v1", shim="auto", api_key=None, effort="low")
         output = io.StringIO()
         with patch.object(cu, "load_user_config", return_value={}), patch.object(
             cu, "probe_responses", return_value={"ok": False, "reason": "unreachable: private diagnostic"}
@@ -32,7 +32,7 @@ class ProbeRetryTests(unittest.TestCase):
         self.assertNotIn("private diagnostic", output.getvalue())
 
     def test_silent_endpoint_is_not_asked_again_on_every_run(self):
-        settings = SimpleNamespace(endpoint="http://test.invalid/v1", shim="auto", api_key=None)
+        settings = SimpleNamespace(endpoint="http://test.invalid/v1", shim="auto", api_key=None, effort="low")
         for reason in ("no answer in 120 s", "HTTP 504"):
             output = io.StringIO()
             with self.subTest(reason=reason), tempfile.TemporaryDirectory() as tmp, patch.object(cu, "STATE", tmp), patch.object(
