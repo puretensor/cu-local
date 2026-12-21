@@ -38,7 +38,7 @@ import urllib.parse
 import uuid
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
-__version__ = "1.1.40"
+__version__ = "1.1.41"
 
 # --------------------------------------------------------------------------- paths
 
@@ -322,6 +322,8 @@ def screen_locked() -> Optional[bool]:
 # --------------------------------------------------------------------------- HTTP helpers
 
 class EndpointRedirectHandler(urllib.request.HTTPRedirectHandler):
+    http_error_308 = urllib.request.HTTPRedirectHandler.http_error_302  # Python 3.9 has no 308
+
     @staticmethod
     def origin(url: str) -> Tuple[str, Optional[str], Optional[int]]:
         parts = urllib.parse.urlsplit(url)
@@ -329,14 +331,29 @@ class EndpointRedirectHandler(urllib.request.HTTPRedirectHandler):
         return parts.scheme, parts.hostname, port
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
+        old, new = self.origin(req.full_url), self.origin(newurl)
+        if req.get_method() == "POST" or (old[0], new[0], new[1]) == ("http", "https", old[1]):
+            # urllib would resend a POST without its body, and a GET without the key: a 405 or 401 that explains nothing.
+            raise urllib.error.URLError("the server redirects to %s: use that address in the endpoint URL" % newurl)
         redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
-        if redirected is not None and self.origin(req.full_url) != self.origin(redirected.full_url):
+        if redirected is not None and old != self.origin(redirected.full_url):
             redirected.remove_header("Authorization")
         return redirected
 
 
 def open_endpoint(req: urllib.request.Request, timeout: float) -> Any:
     return urllib.request.build_opener(EndpointRedirectHandler()).open(req, timeout=timeout)
+
+
+def redact(text: str, *secrets: Optional[str]) -> str:
+    """Remove credentials from server text before it is shown, logged or returned."""
+    for sec in secrets:
+        if sec and len(sec) >= 8:
+            text = text.replace(sec, "[redacted]")
+        elif sec:
+            # A placeholder such as "x" or "ollama" is in ordinary text too, so hide it only where it is named as the key.
+            text = re.sub(r"(?i:(bearer\s+|api[ _-]?key(?:\s+provided)?[\"'=: ]+))%s(?!\w)" % re.escape(sec), r"\1[redacted]", text)
+    return re.sub(r"(?i)(bearer\s+|api[_-]?key[\"'=: ]+)[A-Za-z0-9._\-]{8,}", r"\1[redacted]", text)
 
 
 def http_json(url: str, body: Optional[Dict[str, Any]] = None, timeout: float = 30,
@@ -791,6 +808,16 @@ class UpstreamError(RuntimeError):
     pass
 
 
+def _is_json(text: str) -> bool:
+    if text.rstrip()[-1:] not in ("}", "]", '"'):  # what arguments end with; saves parsing every partial string
+        return False
+    try:
+        json.loads(text)
+    except (ValueError, RecursionError):
+        return False
+    return True
+
+
 # Chat finish reasons, in lower case, that do not mean "done". Every other word counts as done, because servers
 # spell a normal end in many ways ("eos_token", "stop_sequence") and send it on every turn.
 FINISH_CUT = {None: "upstream_ended", "length": "max_output_tokens", "max_tokens": "max_output_tokens",
@@ -813,9 +840,11 @@ class StreamTranslator:
         self.open_kind: Optional[str] = None       # "reasoning" | "message"
         self.reasoning: Optional[Dict[str, Any]] = None
         self.message: Optional[Dict[str, Any]] = None
-        self.calls: Dict[Any, Dict[str, Any]] = {}  # call identity -> Responses item
-        self.call_ids: Dict[Any, Any] = {}          # upstream id, and (index, id) -> key in calls
-        self.index_key: Dict[Any, Any] = {}
+        self.calls: List[Dict[str, Any]] = []          # Responses items, in the order they started
+        self.call_ids: Dict[Any, Dict[str, Any]] = {}  # upstream id, and (index, id) -> the call it started
+        self.at_index: Dict[Any, Dict[str, Any]] = {}  # upstream index -> the call it is on now
+        self.by_delta: set = set()                     # the parts of the reply that deltas have brought
+        self.chunks = 0
         self.usage: Optional[Dict[str, Any]] = None
         self.finish: Optional[str] = None
 
@@ -908,48 +937,61 @@ class StreamTranslator:
                            content_index=0, delta=text))
         return ev
 
+    def _name_call(self, it: Dict[str, Any], flat: str) -> None:
+        ns, it["name"] = self.names.get(flat, (None, flat))
+        it["_flat"] = flat
+        it.pop("namespace", None)
+        if ns:
+            it["namespace"] = ns
+
     def _tool_delta(self, tc: Dict[str, Any], pos: int = 0) -> List[Dict[str, Any]]:
+        """Add one tool-call delta to the call it belongs to.
+
+        Servers mark calls differently: the index or the id can be missing or the same for every call, and some send a
+        new id with every delta. So only a function name starts a call, an id counts only if a call started with it,
+        and arguments that are complete JSON take no more text.
+        """
         ev: List[Dict[str, Any]] = []
-        index = pos if tc.get("index") is None else tc["index"]
         fn = tc.get("function") or {}
-        call_id = tc.get("id")
-        idx_key = self.index_key.get(index, index)
-        if call_id:
-            slot = self.calls.get(idx_key)
-            known = self.call_ids.get((index, call_id))
-            if known is None and (slot["_upstream_id"] if slot else not fn.get("name")):
-                # The id decides, unless a name arrives at a free index: some servers (LocalAI, Xinference)
-                # give every call of a reply the same id.
-                known = self.call_ids.get(call_id)
-            if known is not None:
-                idx_key = known
-            elif slot and slot["_upstream_id"]:
-                idx_key = (index, call_id)
-            self.call_ids[(index, call_id)] = self.call_ids[call_id] = idx_key
-            self.index_key[index] = idx_key
-        it = self.calls.get(idx_key)
-        if it is not None and call_id:
-            it["_upstream_id"] = call_id
+        flat, args, call_id = fn.get("name") or "", fn.get("arguments") or "", tc.get("id")
+        if not isinstance(args, str):
+            args = json.dumps(args)
+        index = pos if tc.get("index") is None else tc["index"]
+        current = self.at_index.get(index)
+        it = self.call_ids.get((index, call_id))
+        if it is None and (not flat or tc.get("index") is None or current is not None):
+            it = self.call_ids.get(call_id)  # but a name at a free index is a new call, even under a known id
+        new_id = bool(call_id) and it is None
+        if it is None or (current is not None and it is not current and not flat and _is_json(it["arguments"])):
+            it = current
+        if it is not None and it["_flat"] and flat:
+            if new_id and it["_upstream_id"] or it["_chunk"] == self.chunks:  # one chunk names a call once
+                it = None
+            elif (not it["arguments"] and flat not in self.names
+                  and any(n.startswith(it["_flat"] + flat) for n in self.names)):
+                self._name_call(it, it["_flat"] + flat)  # the name itself comes in pieces
+            elif flat != it["_flat"]:
+                it = None
+            else:  # the name again, or another call to the same tool? The next argument text tells.
+                it["_named_again"] = _is_json(it["arguments"])
+        if it is not None and it.get("_named_again") and args.strip():
+            flat, it = it["_flat"], None
         if it is None:
             ev += self._close_open()
-            flat = fn.get("name") or ""
-            ns, name = self.names.get(flat, (None, flat))
-            if not call_id or any(c["call_id"] == call_id for c in self.calls.values()):
-                call_id = "call_" + uuid.uuid4().hex[:16]  # outputs are matched by call_id, so it must be unique
-            it = {"type": "function_call", "id": "fc_" + uuid.uuid4().hex[:16], "call_id": call_id,
-                  "name": name, "arguments": "", "status": "in_progress"}
-            if ns:
-                it["namespace"] = ns
-            self.calls[idx_key] = it
-            it["_upstream_id"] = tc.get("id")
+            # Outputs are matched by call_id, so it must be unique even when the server's id is not.
+            free = bool(call_id) and all(c["call_id"] != call_id for c in self.calls)
+            it = {"type": "function_call", "id": "fc_" + uuid.uuid4().hex[:16],
+                  "call_id": call_id if free else "call_" + uuid.uuid4().hex[:16],
+                  "name": "", "arguments": "", "status": "in_progress", "_upstream_id": call_id}
+            self._name_call(it, flat)
+            self.calls.append(it)
+            if call_id:
+                self.call_ids[call_id] = self.call_ids[(index, call_id)] = it
             self.output.append(it)
             ev.append(self._ev("response.output_item.added", output_index=len(self.output) - 1, item=self._public(it)))
-        elif fn.get("name") and not it["name"]:
-            ns, name = self.names.get(fn["name"], (None, fn["name"]))
-            it["name"] = name
-            if ns:
-                it["namespace"] = ns
-        args = fn.get("arguments")
+        elif flat and not it["_flat"]:
+            self._name_call(it, flat)
+        self.at_index[index], it["_chunk"] = it, self.chunks
         if args:
             it["arguments"] += args
             ev.append(self._ev("response.function_call_arguments.delta", item_id=it["id"],
@@ -958,13 +1000,19 @@ class StreamTranslator:
 
     def feed(self, chunk: Dict[str, Any]) -> List[Dict[str, Any]]:
         ev: List[Dict[str, Any]] = []
+        self.chunks += 1
         if chunk.get("error"):
             err = chunk["error"]
-            raise UpstreamError(err.get("message") if isinstance(err, dict) else str(err))
+            raise UpstreamError(str(err.get("message") or json.dumps(err)) if isinstance(err, dict) else str(err))
         if chunk.get("usage"):
             self.usage = chunk["usage"]
         for ch in chunk.get("choices") or []:
-            d = ch.get("delta") or ch.get("message") or {}
+            d = ch.get("delta") or {}
+            if d:
+                self.by_delta.update(k.replace("_content", "") for k, v in d.items() if v)
+            else:
+                # The whole reply of a server that did not stream, or a last chunk that repeats what deltas brought.
+                d = {k: v for k, v in (ch.get("message") or {}).items() if k.replace("_content", "") not in self.by_delta}
             r = d.get("reasoning_content") or d.get("reasoning")
             if isinstance(r, str) and r:
                 ev += self._reasoning_delta(r)
@@ -988,7 +1036,7 @@ class StreamTranslator:
             raise UpstreamError("generation failed (finish_reason: %s)" % self.finish)
         truncated = self.finish in FINISH_CUT
         ev = self._close_open("incomplete" if truncated else "completed")
-        for it in self.calls.values():
+        for it in self.calls:
             it["status"] = "incomplete" if truncated else "completed"
             if not it["arguments"] and not truncated:
                 it["arguments"] = "{}"
@@ -1075,6 +1123,10 @@ class ShimServer(http.server.ThreadingHTTPServer):
         self.model_override = model_override
         self.log = log
 
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        # Mostly a client that hung up. The default prints a traceback, which can quote unredacted server text.
+        info("shim: %s while answering a client" % type(sys.exc_info()[1]).__name__)
+
 
 class ShimHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -1095,20 +1147,34 @@ class ShimHandler(http.server.BaseHTTPRequestHandler):
         return h
 
     def _redact(self, text: str) -> str:
-        """Remove credentials from upstream text before it is logged or returned."""
-        secrets = [self.server.api_key or "", (self.headers.get("Authorization") or "").replace("Bearer ", "")]
-        for sec in secrets:
-            if sec:
-                text = text.replace(sec, "[redacted]")
-        return re.sub(r"(?i)(bearer\s+|api[_-]?key[\"'=: ]+)[A-Za-z0-9._\-]{8,}", r"\1[redacted]", text)
+        return redact(text, self.server.api_key, re.sub(r"(?i)^bearer\s+", "", self.headers.get("Authorization") or ""))
 
-    def _send_json(self, code: int, obj: Any) -> None:
+    def _send_json(self, code: int, obj: Any, close: bool = False) -> None:
+        """Send a JSON reply. close=True is for a request whose body was not read: its bytes would be taken for the
+        next request on this connection."""
         body = json.dumps(obj).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
+        if close:
+            self.send_header("Connection", "close")  # http.server closes the socket on this header
         self.end_headers()
         self.wfile.write(body)
+        if close:
+            # Closing with unread input resets the connection, and a client that is still sending can lose the reply.
+            with contextlib.suppress(OSError):
+                self.connection.shutdown(socket.SHUT_WR)
+                self.connection.settimeout(1)
+                end = time.monotonic() + 5
+                while time.monotonic() < end and self.rfile.read1(65536):
+                    pass
+
+    def _from_web_page(self) -> bool:
+        """Browsers send Origin with every POST. A page on another site must not spend the user's API key."""
+        origin = self.headers.get("Origin")
+        with contextlib.suppress(ValueError):
+            return origin is not None and urllib.parse.urlsplit(origin).hostname not in ("localhost", "127.0.0.1", "::1")
+        return True
 
     def _path(self) -> str:
         return urllib.parse.urlsplit(self.path).path.rstrip("/")
@@ -1119,6 +1185,11 @@ class ShimHandler(http.server.BaseHTTPRequestHandler):
             try:
                 with open_endpoint(req, timeout=30) as r:
                     return self._send_json(r.status, json.loads(r.read()))
+            except urllib.error.HTTPError as e:
+                with e:
+                    body = self._redact(e.read().decode("utf-8", "replace"))
+                return self._send_json(e.code if e.code >= 400 else 502,
+                                       {"error": {"message": "upstream /models: HTTP %s: %s" % (e.code, body[:2000])}})
             except Exception as e:  # noqa: BLE001
                 return self._send_json(502, {"error": {"message": "upstream /models failed: %s" % self._redact(str(e))}})
         if self._path() in ("", "/health", "/v1"):
@@ -1126,15 +1197,16 @@ class ShimHandler(http.server.BaseHTTPRequestHandler):
         self._send_json(404, {"error": {"message": "not found"}})
 
     def do_POST(self) -> None:
+        if self._from_web_page():
+            return self._send_json(403, {"error": {"message": "cu-local shim does not serve web pages"}}, close=True)
         if not self._path().endswith("/responses"):
-            return self._send_json(404, {"error": {"message": "cu-local shim only serves /v1/responses"}})
+            return self._send_json(404, {"error": {"message": "cu-local shim only serves /v1/responses"}}, close=True)
         try:
             length = int(self.headers.get("Content-Length") or 0)
             if length <= 0:
                 raise ValueError
         except ValueError:
-            self.close_connection = True
-            return self._send_json(400, {"error": {"message": "expected a positive Content-Length"}})
+            return self._send_json(400, {"error": {"message": "expected a positive Content-Length"}}, close=True)
         try:
             req = json.loads(self.rfile.read(length))
             chat, names = translate_request(req, text_only=self.server.text_only,
@@ -1156,7 +1228,8 @@ class ShimHandler(http.server.BaseHTTPRequestHandler):
                     del chat["reasoning_effort"]
                     continue
                 self.log_message("upstream HTTP %s", e.code)
-                return self._send_json(e.code, {"error": {"message": "upstream: " + body[:2000], "type": "upstream_error"}})
+                return self._send_json(e.code if e.code >= 400 else 502,
+                                       {"error": {"message": "upstream: " + body[:2000], "type": "upstream_error"}})
             except Exception as e:  # noqa: BLE001
                 return self._send_json(502, {"error": {"message": "upstream unreachable: %s" % self._redact(str(e))}})
         tr = StreamTranslator(chat.get("model") or "", names)

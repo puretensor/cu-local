@@ -36,7 +36,7 @@ Keeping Sol's instructions matters. With generic fallback instructions, DeepSeek
 
 ## The shim (Responses → Chat Completions)
 
-The shim is stateless: Codex sends `store: false` and the full history on every request.
+The shim is stateless: Codex sends `store: false` and the full history on every request. A request that a browser sends for a page on another site gets a 403, so that no web page can use your API key through it.
 
 | Responses input | Chat Completions message |
 |---|---|

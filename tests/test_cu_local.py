@@ -55,8 +55,10 @@ def running_shim(reply, **options):
         do_GET = do_POST = answer
 
     up = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
-    threading.Thread(target=up.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
-    shim = cu.start_shim("http://127.0.0.1:%d/v1" % up.server_address[1], **options)
+    settings = dict(dict(text_only=False, replay_reasoning=False, api_key=None, model_override=None, log=None), **options)
+    shim = cu.ShimServer(("127.0.0.1", 0), "http://127.0.0.1:%d/v1" % up.server_address[1], **settings)
+    for server in (up, shim):  # a short interval, because shutdown() waits for it
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
     try:
         yield "http://127.0.0.1:%d/v1" % shim.server_address[1], seen
     finally:
