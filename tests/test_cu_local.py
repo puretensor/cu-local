@@ -2,6 +2,7 @@
 
 Run: python3 -m unittest discover -s tests -v
 """
+import contextlib
 import http.server
 import importlib.util
 import json
@@ -28,6 +29,44 @@ def fake_profile(**over):
     }
     p.update(over)
     return p
+
+
+@contextlib.contextmanager
+def running_shim(reply, **options):
+    """Run the real shim in front of a fake server on this machine.
+
+    reply(request) gets {"path", "headers", "body"} and returns (status, bytes) or (status, bytes, extra headers).
+    Yields the base URL of the shim and the list of requests the server got."""
+    seen = []
+
+    class Upstream(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def answer(self):
+            raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            seen.append({"path": self.path, "headers": self.headers, "body": json.loads(raw) if raw else None})
+            status, body, *extra = reply(seen[-1])
+            self.send_response(status)
+            for k, v in dict({"Content-Length": str(len(body))}, **(extra[0] if extra else {})).items():
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(body)
+        do_GET = do_POST = answer
+
+    up = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
+    threading.Thread(target=up.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
+    shim = cu.start_shim("http://127.0.0.1:%d/v1" % up.server_address[1], **options)
+    try:
+        yield "http://127.0.0.1:%d/v1" % shim.server_address[1], seen
+    finally:
+        for server in (shim, up):
+            server.shutdown()
+            server.server_close()
+
+
+def chat_reply(content="ok", finish="stop"):
+    return json.dumps({"choices": [{"message": {"content": content}, "finish_reason": finish}]}).encode()
 
 
 class CatalogTests(unittest.TestCase):

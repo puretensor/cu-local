@@ -38,7 +38,7 @@ import urllib.parse
 import uuid
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
-__version__ = "1.1.39"
+__version__ = "1.1.40"
 
 # --------------------------------------------------------------------------- paths
 
@@ -435,12 +435,30 @@ def _user_content(parts: Any, text_only: bool) -> Any:
     return out
 
 
-def flatten_schema(schema: Dict[str, Any]) -> Dict[str, Any]:
+def _follow_ref(branch: Dict[str, Any], root: Dict[str, Any], followed: Tuple[str, ...]) -> Tuple[Dict[str, Any], Tuple[str, ...]]:
+    """Fill in a branch that is a reference into the same schema, as pydantic writes its unions."""
+    while isinstance(branch.get("$ref"), str) and branch["$ref"].startswith("#/"):
+        ref = branch["$ref"]
+        target: Any = root
+        for key in urllib.parse.unquote(ref[2:]).split("/"):
+            target = target.get(key.replace("~1", "/").replace("~0", "~")) if isinstance(target, dict) else None
+        if ref in followed or not isinstance(target, dict):
+            return {}, followed  # a cycle, or a reference to nothing
+        followed += (ref,)
+        branch = dict(target, **{k: v for k, v in branch.items() if k != "$ref"})
+    return branch, followed
+
+
+def flatten_schema(schema: Dict[str, Any], root: Optional[Dict[str, Any]] = None,
+                   followed: Tuple[str, ...] = ()) -> Dict[str, Any]:
     """Some upstreams reject oneOf/anyOf/allOf at the top level of a tool schema. Merge the branches
     into one object schema: properties are unioned; a field stays required only if every oneOf/anyOf
     branch requires it (allOf: if any does). Every call that uses only arguments its branch lists
     still fits. A oneOf/anyOf branch that merely tolerates an argument does not count: that would
-    turn its schema into {} and hide the type from the model."""
+    turn its schema into {} and hide the type from the model.
+
+    root and followed are for the recursion: references start at the whole schema, and can form a cycle."""
+    root = schema if root is None else root
     keys = [k for k in ("oneOf", "anyOf", "allOf") if isinstance(schema.get(k), list)]
     if not keys:
         return schema
@@ -456,7 +474,13 @@ def flatten_schema(schema: Dict[str, Any]) -> Dict[str, Any]:
     props = dict(out.get("properties") or {})
     required = set(out.get("required") or [])
     for k in keys:
-        branches = [flatten_schema(b) if isinstance(b, dict) else {} for b in schema[k] if b is not False]
+        branches = []
+        for b in schema[k]:
+            if isinstance(b, dict):
+                b, path = _follow_ref(b, root, followed)
+                branches.append(flatten_schema(b, root, path))
+            elif b is not False:
+                branches.append({})
         reqs = [set(b.get("required") or []) for b in branches]
         names = {name for b in branches for name in b.get("properties") or {}}
         for name in sorted(names - props.keys()):
@@ -514,20 +538,21 @@ def translate_tools(tools: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], 
     names: Dict[str, Tuple[Optional[str], str]] = {}
     offered = set()
 
-    def add(fn: Dict[str, Any], ns: Optional[str]) -> None:
+    def add(fn: Dict[str, Any], ns: Optional[str], intro: str = "") -> bool:
         if fn.get("parameters") is not None and not isinstance(fn["parameters"], dict):
             raise ValueError("function parameters must be a JSON object")
         name = fn.get("name")
         if not name or (ns, name) in offered:
-            return
+            return False
         offered.add((ns, name))
         flat = _unused_wire_name(_flat(ns, name), names.keys())
         names[flat] = (ns, name)
         f = {"name": flat, "parameters": flatten_schema(fn.get("parameters") or {"type": "object", "properties": {}})}
-        desc = fn.get("description")
+        desc = "\n\n".join(str(d) for d in (intro, fn.get("description")) if d)
         if desc:
             f["description"] = desc
         out.append({"type": "function", "function": f})
+        return True
 
     for t in tools or []:
         if not isinstance(t, dict):
@@ -535,9 +560,14 @@ def translate_tools(tools: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], 
         if t.get("type") == "function":
             add(t, None)
         elif t.get("type") == "namespace":
+            # The instructions of an MCP server. Chat has no place for them but the description of a tool.
+            intro = str(t.get("description") or "").strip()
+            if re.fullmatch(r"Tools in the \S+ namespace\.", intro):
+                intro = ""  # what Codex writes when the server has none
             for inner in t.get("tools") or []:
                 if isinstance(inner, dict) and inner.get("type", "function") == "function":
-                    add(inner, t.get("name") or None)
+                    if add(inner, t.get("name") or None, intro):
+                        intro = ""
         # custom / web_search / file_search / etc. have no Chat equivalent: dropped.
     return out, names
 
@@ -575,13 +605,35 @@ def repair_tool_pairs(msgs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return out
 
 
+def _history_arguments(raw: Any) -> str:
+    """The arguments of a past call, as a JSON object that any Chat server can parse.
+
+    Codex keeps a call it could not parse and resends it with every request, and SGLang, Ollama, llama.cpp and
+    vLLM before 0.29 refuse the whole request over one bad string. The raw text stays for the model to read next
+    to Codex's error. Valid objects pass byte for byte, so the server's prompt cache still matches.
+    """
+    if not isinstance(raw, str):
+        raw = "" if raw is None else json.dumps(raw)
+    if not raw.strip():
+        return "{}"  # Codex runs a blank string as a call without arguments
+    try:
+        args = json.loads(raw)
+        # Python also takes NaN, 1e999 and lone surrogates, which other parsers refuse.
+        json.dumps(args, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        if isinstance(args, dict):
+            return raw
+    except (ValueError, RecursionError):
+        pass
+    return json.dumps({"_malformed_arguments": raw.encode("utf-8", "replace").decode("utf-8")}, ensure_ascii=False)
+
+
 def translate_request(req: Dict[str, Any], *, text_only: bool = False, replay_reasoning: bool = False,
                       model_override: Optional[str] = None) -> Tuple[Dict[str, Any], Dict[str, Tuple[Optional[str], str]]]:
     """Responses API request -> Chat Completions request (stateless; Codex resends history)."""
     if not isinstance(req, dict):
         raise ValueError("request must be a JSON object")
     for key, types in (("reasoning", (dict,)), ("input", (str, list)), ("tools", (list,))):
-        if req.get(key) is not None and not isinstance(req[key], types):
+        if req.get(key) and not isinstance(req[key], types):  # an empty value of any type means "none"
             raise ValueError("invalid type for " + key)
     tools, names = translate_tools(req.get("tools") or [])
     aliases = {identity: wire for wire, identity in names.items()}
@@ -676,7 +728,7 @@ def translate_request(req: Dict[str, Any], *, text_only: bool = False, replay_re
             a.setdefault("tool_calls", []).append({
                 "id": it.get("call_id") or it.get("id") or "call_" + uuid.uuid4().hex[:12],
                 "type": "function",
-                "function": {"name": wire_name(it), "arguments": args or "{}"},
+                "function": {"name": wire_name(it), "arguments": _history_arguments(args)},
             })
             seen_non_system = True
         elif typ in ("function_call_output", "custom_tool_call_output"):
@@ -1088,21 +1140,27 @@ class ShimHandler(http.server.BaseHTTPRequestHandler):
             chat, names = translate_request(req, text_only=self.server.text_only,
                                             replay_reasoning=self.server.replay_reasoning,
                                             model_override=self.server.model_override)
-        except (ValueError, TypeError, AttributeError):
-            return self._send_json(400, {"error": {"message": "invalid Responses request"}})
-        up = urllib.request.Request(self.server.upstream + "/chat/completions",
-                                    data=json.dumps(chat).encode(), headers=self._headers(), method="POST")
-        try:
-            resp = open_endpoint(up, timeout=self.server.timeout)
-        except urllib.error.HTTPError as e:
-            with e:
-                body = self._redact(e.read().decode("utf-8", "replace"))
-            self.log_message("upstream HTTP %s", e.code)
-            return self._send_json(e.code, {"error": {"message": "upstream: " + body[:2000], "type": "upstream_error"}})
-        except Exception as e:  # noqa: BLE001
-            return self._send_json(502, {"error": {"message": "upstream unreachable: %s" % self._redact(str(e))}})
+        except (ValueError, TypeError, AttributeError, RecursionError) as e:
+            return self._send_json(400, {"error": {"message": self._redact("invalid Responses request: %s" % e)}})
+        while True:
+            up = urllib.request.Request(self.server.upstream + "/chat/completions",
+                                        data=json.dumps(chat).encode(), headers=self._headers(), method="POST")
+            try:
+                resp = open_endpoint(up, timeout=self.server.timeout)
+                break
+            except urllib.error.HTTPError as e:
+                with e:
+                    body = self._redact(e.read().decode("utf-8", "replace"))
+                if e.code in (400, 422) and "reasoning_effort" in chat and re.search(r"(?i)thinking|reasoning[ _]effort", body):
+                    # Codex always sends an effort, and Ollama refuses one for a model that cannot think.
+                    del chat["reasoning_effort"]
+                    continue
+                self.log_message("upstream HTTP %s", e.code)
+                return self._send_json(e.code, {"error": {"message": "upstream: " + body[:2000], "type": "upstream_error"}})
+            except Exception as e:  # noqa: BLE001
+                return self._send_json(502, {"error": {"message": "upstream unreachable: %s" % self._redact(str(e))}})
         tr = StreamTranslator(chat.get("model") or "", names)
-        if req.get("stream", True):
+        if req.get("stream"):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Cache-Control", "no-cache")

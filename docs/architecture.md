@@ -44,9 +44,10 @@ The shim is stateless: Codex sends `store: false` and the full history on every 
 | later `developer` messages | `user` message wrapped in `<developer>` |
 | `user` with `input_text` / `input_image` | `user` with `text` / `image_url` parts |
 | `reasoning` items | dropped, or `reasoning_content` with `--replay-reasoning` |
-| `function_call` (with `namespace`) | assistant `tool_calls`, name `namespace__name` |
+| `function_call` (with `namespace`) | assistant `tool_calls`, name `namespace__name`; arguments that are not a JSON object are wrapped as `{"_malformed_arguments": "…"}`, because many servers refuse the whole request over them |
 | `function_call_output` with images | `tool` message (text), then a `user` message carrying the images |
-| `namespace` tools | flattened to `namespace__name` functions (shortened with a hash over 64 characters; `_2` is added if the name is taken) |
+| `namespace` tools | flattened to `namespace__name` functions (shortened with a hash over 64 characters; `_2` is added if the name is taken); the namespace's description goes in front of that of its first tool |
+| `reasoning.effort` | `reasoning_effort`, left out if the server refuses it for the model |
 | `custom`, `web_search` tools | dropped |
 
 | Chat stream delta | Responses events |

@@ -56,3 +56,25 @@ class SchemaAlternativesTests(unittest.TestCase):
         for key in ("oneOf", "anyOf"):
             out = cu.flatten_schema({key: [{"properties": {"x": {"type": "integer"}}}, {"properties": {"x": False, "y": False}}]})
             self.assertEqual(out["properties"], {"x": {"type": "integer"}})
+
+    def test_branches_that_are_references_keep_their_arguments(self):
+        # This is how pydantic and zod write a union of models.
+        click = {"type": "object", "properties": {"action": {"const": "click"}, "x": {"type": "integer"}}, "required": ["action", "x"]}
+        text = {"type": "object", "properties": {"action": {"const": "type"}, "at": {"$ref": "#/$defs/Spot"}}, "required": ["action"]}
+        defs = {"Click": click, "Type/Text": text, "Both": {"anyOf": [{"$ref": "#/$defs/Click"}, {"$ref": "#/$defs/Type~1Text"}]},
+                "Spot": {"type": "string"}}
+        for branches in ([{"$ref": "#/$defs/Click"}, {"$ref": "#/$defs/Type~1Text"}], [{"$ref": "#/$defs/Both"}]):
+            with self.subTest(branches=branches):
+                out = cu.flatten_schema({"oneOf": branches, "$defs": defs})
+                self.assertEqual(out["properties"], {"action": {"anyOf": [{"const": "click"}, {"const": "type"}]},
+                                                     "x": {"type": "integer"}, "at": {"$ref": "#/$defs/Spot"}})
+                self.assertEqual(out["required"], ["action"])
+                self.assertEqual(out["$defs"], defs)  # "at" still needs them
+
+    def test_references_that_lead_nowhere_do_not_break_the_tool(self):
+        node = {"anyOf": [{"$ref": "#/$defs/Node"}, {"properties": {"a": {"type": "string"}}}]}
+        for ref in ("#/$defs/Node", "#/$defs/Missing", "https://example.invalid/schema.json", "#/$defs/Self"):
+            with self.subTest(ref=ref):
+                out = cu.flatten_schema({"oneOf": [{"$ref": ref}, {"properties": {"b": {"type": "integer"}}}],
+                                         "$defs": {"Node": node, "Self": {"$ref": "#/$defs/Self"}}})
+                self.assertEqual(out["properties"]["b"], {"type": "integer"})
