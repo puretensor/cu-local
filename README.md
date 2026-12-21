@@ -83,7 +83,7 @@ It's one Python file using only the standard library. Read it before you run it:
 
 | Command | What it does |
 |---|---|
-| `cu-local run "task"` | Run one task. Extra Codex flags go after `--`, e.g. `-- --json`. |
+| `cu-local run "task"` | Run one task. Extra Codex flags go after `--`, e.g. `-- --json`. `cu-local run -` reads the task from stdin; otherwise piped input is ignored. |
 | `cu-local doctor --endpoint URL [--save]` | Check the Mac and the server, and recommend settings. |
 | `cu-local bench [--repeats N] [--quit-apps]` | Run the reference tasks and check the results. Writes `results.json`. `--quit-apps` quits Calculator and TextEdit between tasks, for cleaner runs. |
 | `cu-local shim --upstream URL` | Run the Responses→Chat shim on its own, for any Responses client. |

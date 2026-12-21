@@ -26,6 +26,7 @@ import shlex
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -37,7 +38,7 @@ import urllib.parse
 import uuid
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
-__version__ = "1.1.38"
+__version__ = "1.1.39"
 
 # --------------------------------------------------------------------------- paths
 
@@ -437,7 +438,9 @@ def _user_content(parts: Any, text_only: bool) -> Any:
 def flatten_schema(schema: Dict[str, Any]) -> Dict[str, Any]:
     """Some upstreams reject oneOf/anyOf/allOf at the top level of a tool schema. Merge the branches
     into one object schema: properties are unioned; a field stays required only if every oneOf/anyOf
-    branch requires it (allOf: if any does). Looser than the original, never stricter."""
+    branch requires it (allOf: if any does). Every call that uses only arguments its branch lists
+    still fits. A oneOf/anyOf branch that merely tolerates an argument does not count: that would
+    turn its schema into {} and hide the type from the model."""
     keys = [k for k in ("oneOf", "anyOf", "allOf") if isinstance(schema.get(k), list)]
     if not keys:
         return schema
@@ -455,27 +458,33 @@ def flatten_schema(schema: Dict[str, Any]) -> Dict[str, Any]:
     for k in keys:
         branches = [flatten_schema(b) if isinstance(b, dict) else {} for b in schema[k] if b is not False]
         reqs = [set(b.get("required") or []) for b in branches]
-        names = {name for b in branches for name in b.get("properties", {})}
+        names = {name for b in branches for name in b.get("properties") or {}}
         for name in sorted(names - props.keys()):
             distinct = {}
             for b in branches:
-                if name in b.get("properties", {}):
+                if name in (b.get("properties") or {}):
                     sub = b["properties"][name]
                 elif k == "allOf":
                     # Ignoring unnamed branch constraints can only loosen the intersection.
                     continue
+                elif b.get("additionalProperties") and isinstance(b["additionalProperties"], dict):
+                    sub = b["additionalProperties"]
                 else:
-                    sub = True if b.get("patternProperties") else b.get("additionalProperties", True)
-                if refers_to_removed_branch(sub):
-                    sub = {}
+                    continue
+                if sub is False:
+                    continue
+                if not isinstance(sub, dict) or refers_to_removed_branch(sub):
+                    sub = {}  # true, or a null that is no schema at all
                 distinct.setdefault(json.dumps(sub, sort_keys=True), sub)
             variants = list(distinct.values())
+            if not variants:
+                continue
             if k == "allOf":
                 # Any one conjunct is a safe approximation of the intersection.
-                props[name] = next((v for v in variants if v is not True and v != {}), {})
+                props[name] = next((v for v in variants if v), {})
             elif len(variants) == 1:
                 props[name] = variants[0]
-            elif True in variants or {} in variants:
+            elif {} in variants:
                 props[name] = {}
             else:
                 props[name] = {"anyOf": variants}
@@ -528,7 +537,7 @@ def translate_tools(tools: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], 
         elif t.get("type") == "namespace":
             for inner in t.get("tools") or []:
                 if isinstance(inner, dict) and inner.get("type", "function") == "function":
-                    add(inner, t.get("name"))
+                    add(inner, t.get("name") or None)
         # custom / web_search / file_search / etc. have no Chat equivalent: dropped.
     return out, names
 
@@ -576,16 +585,27 @@ def translate_request(req: Dict[str, Any], *, text_only: bool = False, replay_re
             raise ValueError("invalid type for " + key)
     tools, names = translate_tools(req.get("tools") or [])
     aliases = {identity: wire for wire, identity in names.items()}
+    # Flat name -> wire name of the one namespaced tool it spells (None if two share it). A "_2" that
+    # _unused_wire_name added is no flat name: clients never see it, so it must mean another tool.
+    flat_names: Dict[str, Optional[str]] = {}
+    for wire, (ns, name) in names.items():
+        if ns:
+            flat = _flat(ns, name)
+            flat_names[flat] = None if flat in flat_names else wire
 
     used_names = set(names)
 
     def wire_name(item: Dict[str, Any]) -> str:
-        ns, name = item.get("namespace"), item.get("name") or "tool"
+        ns, name = item.get("namespace") or None, item.get("name") or "tool"
         identity = (ns, name)
         if identity not in aliases:
-            alias = _unused_wire_name(_flat(ns, name), used_names)
+            flat = _flat(ns, name)
+            # tool_choice has no namespace field, and neither do the calls in old Codex histories.
+            alias = None if ns else flat_names.get(flat)
+            if alias is None:
+                alias = _unused_wire_name(flat, used_names)
+                used_names.add(alias)
             aliases[identity] = alias
-            used_names.add(alias)
         return aliases[identity]
 
     msgs: List[Dict[str, Any]] = []
@@ -719,6 +739,15 @@ class UpstreamError(RuntimeError):
     pass
 
 
+# Chat finish reasons, in lower case, that do not mean "done". Every other word counts as done, because servers
+# spell a normal end in many ways ("eos_token", "stop_sequence") and send it on every turn.
+FINISH_CUT = {None: "upstream_ended", "length": "max_output_tokens", "max_tokens": "max_output_tokens",
+              "model_length": "max_output_tokens", "model_context_window_exceeded": "max_output_tokens",
+              "content_filter": "content_filter", "safety": "content_filter", "sensitive": "content_filter"}
+FINISH_FAILED = ("error", "abort", "aborted", "cancelled", "canceled", "timeout", "parse_error", "network_error",
+                 "server_interrupted", "insufficient_system_resource", "malformed_function_call")
+
+
 class StreamTranslator:
     """Chat Completions stream chunks -> Responses API stream events."""
 
@@ -733,7 +762,7 @@ class StreamTranslator:
         self.reasoning: Optional[Dict[str, Any]] = None
         self.message: Optional[Dict[str, Any]] = None
         self.calls: Dict[Any, Dict[str, Any]] = {}  # call identity -> Responses item
-        self.call_ids: Dict[str, Any] = {}
+        self.call_ids: Dict[Any, Any] = {}          # upstream id, and (index, id) -> key in calls
         self.index_key: Dict[Any, Any] = {}
         self.usage: Optional[Dict[str, Any]] = None
         self.finish: Optional[str] = None
@@ -829,16 +858,22 @@ class StreamTranslator:
 
     def _tool_delta(self, tc: Dict[str, Any], pos: int = 0) -> List[Dict[str, Any]]:
         ev: List[Dict[str, Any]] = []
-        index = tc.get("index", pos)
+        index = pos if tc.get("index") is None else tc["index"]
         fn = tc.get("function") or {}
         call_id = tc.get("id")
         idx_key = self.index_key.get(index, index)
         if call_id:
-            if call_id in self.call_ids:
-                idx_key = self.call_ids[call_id]
-            elif idx_key in self.calls and self.calls[idx_key].get("_upstream_id"):
+            slot = self.calls.get(idx_key)
+            known = self.call_ids.get((index, call_id))
+            if known is None and (slot["_upstream_id"] if slot else not fn.get("name")):
+                # The id decides, unless a name arrives at a free index: some servers (LocalAI, Xinference)
+                # give every call of a reply the same id.
+                known = self.call_ids.get(call_id)
+            if known is not None:
+                idx_key = known
+            elif slot and slot["_upstream_id"]:
                 idx_key = (index, call_id)
-            self.call_ids[call_id] = idx_key
+            self.call_ids[(index, call_id)] = self.call_ids[call_id] = idx_key
             self.index_key[index] = idx_key
         it = self.calls.get(idx_key)
         if it is not None and call_id:
@@ -847,8 +882,9 @@ class StreamTranslator:
             ev += self._close_open()
             flat = fn.get("name") or ""
             ns, name = self.names.get(flat, (None, flat))
-            it = {"type": "function_call", "id": "fc_" + uuid.uuid4().hex[:16],
-                  "call_id": tc.get("id") or "call_" + uuid.uuid4().hex[:16],
+            if not call_id or any(c["call_id"] == call_id for c in self.calls.values()):
+                call_id = "call_" + uuid.uuid4().hex[:16]  # outputs are matched by call_id, so it must be unique
+            it = {"type": "function_call", "id": "fc_" + uuid.uuid4().hex[:16], "call_id": call_id,
                   "name": name, "arguments": "", "status": "in_progress"}
             if ns:
                 it["namespace"] = ns
@@ -888,13 +924,17 @@ class StreamTranslator:
                 ev += self._text_delta(ref)
             for pos, tc in enumerate(d.get("tool_calls") or []):
                 ev += self._tool_delta(tc, pos)
-            if ch.get("finish_reason"):
-                self.finish = ch["finish_reason"]
+            reason = ch.get("finish_reason")
+            if reason:  # an object in SGLang's native shape: {"type": "stop", "matched": 1}
+                self.finish = str(reason.get("type") if isinstance(reason, dict) else reason).lower()
         return ev
 
     def finish_events(self) -> List[Dict[str, Any]]:
-        reasons = {None: "upstream_ended", "length": "max_output_tokens", "content_filter": "content_filter"}
-        truncated = self.finish in reasons
+        """Close the response. Raises UpstreamError when the server says the generation failed: Codex runs
+        a call as soon as it gets output_item.done, whatever status the item has."""
+        if self.finish in FINISH_FAILED:
+            raise UpstreamError("generation failed (finish_reason: %s)" % self.finish)
+        truncated = self.finish in FINISH_CUT
         ev = self._close_open("incomplete" if truncated else "completed")
         for it in self.calls.values():
             it["status"] = "incomplete" if truncated else "completed"
@@ -910,7 +950,7 @@ class StreamTranslator:
             ev.append(self._ev("response.failed", response=resp))
         elif truncated:
             resp = self._response("incomplete")
-            resp["incomplete_details"] = {"reason": reasons[self.finish]}
+            resp["incomplete_details"] = {"reason": FINISH_CUT[self.finish]}
             ev.append(self._ev("response.incomplete", response=resp))
         else:
             ev.append(self._ev("response.completed", response=self._response("completed")))
@@ -920,16 +960,21 @@ class StreamTranslator:
 def iter_sse(resp: Any) -> Iterator[Dict[str, Any]]:
     """Yield complete SSE data events, or one non-streamed JSON completion."""
     def decode(raw: str) -> Dict[str, Any]:
+        text = raw.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
         try:
-            payload = json.loads(raw)
+            payload = json.loads(text)
         except ValueError as e:
             raise UpstreamError("invalid upstream JSON payload") from e
         if not isinstance(payload, dict):
             raise UpstreamError("expected an upstream JSON object")
+        if text != raw and any((ch.get("delta") or ch.get("message") or {}).get("tool_calls")
+                               for ch in payload.get("choices") or []):
+            # U+FFFD in an answer is harmless. In a tool call it would change the code that runs on the Mac.
+            raise UpstreamError("invalid UTF-8 in an upstream tool call")
         return payload
 
     # Universal newlines cover CR, LF and CRLF, even across transport reads.
-    lines = io.TextIOWrapper(resp, encoding="utf-8-sig", newline=None)
+    lines = io.TextIOWrapper(resp, encoding="utf-8-sig", errors="surrogateescape", newline=None)
     fields: List[str] = []
     first = True
     try:
@@ -941,14 +986,22 @@ def iter_sse(resp: Any) -> Iterator[Dict[str, Any]]:
                     return
                 first = False
             if line.startswith("data:"):
-                fields.append(line[5:].lstrip(" "))
+                value = line[5:].strip()
+                if value == "[DONE]":
+                    break
+                payload = None
+                if not fields:
+                    # Some servers leave out the blank line, so one whole object on a line is an event already.
+                    with contextlib.suppress(UpstreamError):
+                        payload = decode(value)
+                if payload is not None:
+                    yield payload
+                elif value:
+                    fields.append(value)
             elif not line and fields:
                 raw = "\n".join(fields)
                 fields.clear()
-                if raw.strip() == "[DONE]":
-                    return
-                if raw.strip():
-                    yield decode(raw)
+                yield decode(raw)
         if fields:
             raise UpstreamError("unterminated upstream SSE event")
     finally:
@@ -1090,10 +1143,10 @@ class ShimHandler(http.server.BaseHTTPRequestHandler):
                 with resp:
                     for chunk in iter_sse(resp):
                         tr.feed(chunk)
+                evs = tr.finish_events()
             except Exception as e:
                 return self._send_json(502, {"error": {"message": "upstream: " + self._redact(str(e)),
                                                        "type": "upstream_error"}})
-            evs = tr.finish_events()
             self._send_json(200, evs[-1]["response"])
 
 
@@ -1133,7 +1186,7 @@ def probe_responses(base_url: str, model: str, api_key: Optional[str] = None,
     res: Dict[str, Any] = {}
     for _ in range(max(1, attempts)):
         res = _probe_responses_once(base_url, model, api_key, timeout)
-        if res.get("ok") or str(res.get("reason", "")).startswith(("HTTP", "unreachable")):
+        if res.get("ok") or str(res.get("reason", "")).startswith(("HTTP", "unreachable", "no answer")):
             break
     return res
 
@@ -1151,6 +1204,8 @@ def _probe_responses_once(base_url: str, model: str, api_key: Optional[str], tim
     t0 = time.time()
     try:
         code, data = http_json(base_url.rstrip("/") + "/responses", body, timeout=timeout, api_key=api_key)
+    except socket.timeout:  # the server took the request; urllib reports a failed connect as URLError
+        return {"ok": False, "reason": "no answer in %g s" % timeout}
     except Exception as e:  # noqa: BLE001
         return {"ok": False, "reason": "unreachable: %s" % e}
     dt = time.time() - t0
@@ -1164,6 +1219,44 @@ def _probe_responses_once(base_url: str, model: str, api_key: Optional[str], tim
     if calls:
         return {"ok": False, "reason": "server dropped the tool namespace", "seconds": dt}
     return {"ok": False, "reason": "no namespaced tool call in native /responses output", "seconds": dt}
+
+
+def says_red(reply: str) -> bool:
+    """Did the model see the vision probe's plain red image, however it words the answer?
+
+    A wrong no is the worse mistake: doctor saves it, and later runs silently send no screenshots.
+    """
+    # Unparsed thinking can arrive with only its closing tag, because some chat templates open it in the prompt.
+    text = re.split(r"[<\[]/think(?:ing)?[>\]]", reply.lower().replace("\u2019", "'"))[-1].replace("_", " ")
+    if re.search(r"\b(?:orange|yellow|green|blue|purple|violet|pink|brown|black|white|gr[ae]y)\b", text):
+        return False
+    for sentence in re.findall(r"[^.!?\n]+[.!?]?", text):
+        if re.search(r"\b(?:red|crimson|scarlet)\b", sentence):
+            # "not red", "I can't tell if it is red", "maybe red", "red?"
+            return not re.search(r"\b(?:not|never|cannot|unable|if|whether|maybe|perhaps|probably|might|may|could"
+                                 r"|guess\w*|no (?:red|image|picture))\b|n't\b|\?", sentence)
+    return False
+
+
+def probe_outcome(probe: Dict[str, Any], *, image: bool = False) -> str:
+    """What a probe settled: "yes", "no", or nothing yet: "slow" (no answer in time) or "busy" (down, overloaded).
+
+    HTTP 500 is "busy" for /responses, which can be asked again, but "no" for an image: llama-server
+    answers every image with 500 when it runs without a vision projector.
+    """
+    reason = str(probe.get("reason") or "")
+    if probe.get("ok"):
+        return "yes"
+    if reason.startswith("no answer") or reason in ("HTTP 504", "HTTP 524"):  # a gateway gave up waiting
+        return "slow"
+    if reason.startswith("unreachable"):
+        return "busy"
+    if not reason.startswith("HTTP "):
+        return "no"
+    code = int(reason[5:])
+    if image:
+        return "busy" if code in (408, 425, 429) or code > 501 else "no"
+    return "no" if code in (200, 400, 404, 405, 422, 501) else "busy"
 
 
 def probe_chat(base_url: str, model: str, api_key: Optional[str] = None, image: bool = False,
@@ -1188,8 +1281,8 @@ def probe_chat(base_url: str, model: str, api_key: Optional[str] = None, image: 
         return {"ok": False, "reason": "HTTP %s" % code, "detail": str(data)[:300], "seconds": dt}
     msg = ((data.get("choices") or [{}])[0].get("message")) or {}
     if image:
-        ans = (msg.get("content") or "").lower()
-        return {"ok": re.fullmatch(r"red[.!]?", ans.strip()) is not None, "answer": ans[:60], "seconds": dt}
+        ans = msg.get("content") or ""
+        return {"ok": says_red(ans), "answer": ans.strip()[-60:], "seconds": dt}
     calls = msg.get("tool_calls") or []
     ok = any((c.get("function") or {}).get("name") == "mcp__probe__ping" for c in calls)
     return {"ok": ok, "reason": None if ok else "model did not emit a tool call", "seconds": dt,
@@ -1197,6 +1290,15 @@ def probe_chat(base_url: str, model: str, api_key: Optional[str] = None, image: 
 
 
 # --------------------------------------------------------------------------- run
+
+def read_api_key(var: Optional[str]) -> Optional[str]:
+    """The key in $var, without the CR or newline that a CRLF .env file leaves on it."""
+    key = os.environ.get(var, "").strip() if var else ""
+    if re.search(r"[^\x20-\x7e\xa0-\xff]", key):
+        # http.client refuses such a header, and its error text quotes the whole key.
+        die("the API key in $%s contains a line break or another character that cannot be sent" % var)
+    return key or None
+
 
 class Settings:
     def __init__(self, ns: argparse.Namespace, *, require_endpoint: bool = True):
@@ -1220,7 +1322,7 @@ class Settings:
 
     @property
     def api_key(self) -> Optional[str]:
-        return os.environ.get(self.api_key_env) if self.api_key_env else None
+        return read_api_key(self.api_key_env)
 
 
 def resolve_model(s: Settings) -> Tuple[str, Optional[int]]:
@@ -1300,20 +1402,31 @@ def _prune_homes(homes: str, keep: str, max_age_days: int = 7) -> None:
         shutil.rmtree(d, ignore_errors=True)
 
 
+# A probe that gets no answer costs minutes, so repeat it once an hour and not on every run.
+PROBE_RETRY = 3600
+
+
 def decide_shim(s: Settings, model: str) -> str:
     if s.shim in ("on", "off"):
         return "shim" if s.shim == "on" else "native"
-    cache = load_user_config().get("probe", {})
+    cfg = load_user_config()
     key = "%s|%s" % (s.endpoint, model)
-    if key in cache:
-        return cache[key]
-    info("probing %s/responses (first run only)..." % s.endpoint)
-    probe = probe_responses(s.endpoint, model, s.api_key)
-    reason = probe.get("reason", "")
-    if reason.startswith("unreachable") or (reason.startswith("HTTP ") and reason not in ("HTTP 400", "HTTP 404", "HTTP 405", "HTTP 422", "HTTP 501")):
+    if key in cfg.get("probe", {}):
+        return cfg["probe"][key]
+    if 0 <= time.time() - cfg.get("probe_slow", {}).get(key, 0) < PROBE_RETRY:
+        info("/responses gave no answer when probed within the last hour; using shim mode (--shim off tries it anyway)")
+        return "shim"
+    info("probing %s/responses (can take a few minutes; --shim on skips it)..." % s.endpoint)
+    outcome = probe_outcome(probe_responses(s.endpoint, model, s.api_key))
+    if outcome == "busy":
         info("native probe temporarily unavailable; using shim for this run")
         return "shim"
-    mode = "native" if probe.get("ok") else "shim"
+    if outcome == "slow":
+        with edit_user_config() as cfg:
+            cfg.setdefault("probe_slow", {})[key] = int(time.time())
+        info("no answer in time; using shim mode for the next hour")
+        return "shim"
+    mode = "native" if outcome == "yes" else "shim"
     with edit_user_config() as cfg:
         cfg.setdefault("probe", {})[key] = mode
     info("using %s mode" % mode)
@@ -1342,6 +1455,8 @@ def cmd_run(ns: argparse.Namespace, extra: List[str]) -> int:
         if screen_locked():
             info("warning: the screen is locked, so Computer Use will not see any window until you unlock it")
         env = dict(os.environ, CODEX_HOME=home)
+        if s.api_key:
+            env[s.api_key_env] = s.api_key  # in native mode Codex reads the variable itself
         argv = [codex, "exec", "--skip-git-repo-check", "-C", ns.cwd or work] + extra + [ns.task]
         if ns.verbose:
             info("model=%s context=%d mode=%s text_only=%s" % (model, context, s.shim_mode, s.text_only))
@@ -1349,7 +1464,15 @@ def cmd_run(ns: argparse.Namespace, extra: List[str]) -> int:
 
 
 def _run_codex(argv: List[str], env: Dict[str, str]) -> int:
-    proc = subprocess.Popen(argv, env=env)
+    stdin = None
+    if not os.isatty(0) and argv[-1] != "-":
+        # codex exec would read this to the end and add it to the task: in a `while read` loop that is every
+        # remaining line, and an open pipe never ends.
+        stdin = subprocess.DEVNULL
+        with contextlib.suppress(OSError):  # stdin may be closed
+            if not stat.S_ISCHR(os.fstat(0).st_mode):  # not /dev/null
+                info("note: piped input is not part of the task; `cu-local run -` reads the task from it")
+    proc = subprocess.Popen(argv, env=env, stdin=stdin)
 
     def forward(signum: int, _frame: Any) -> None:
         with contextlib.suppress(ProcessLookupError):
@@ -1376,7 +1499,7 @@ def _run_codex(argv: List[str], env: Dict[str, str]) -> int:
 
 
 def cmd_shim(ns: argparse.Namespace) -> int:
-    key = os.environ.get(ns.api_key_env) if ns.api_key_env else None
+    key = read_api_key(ns.api_key_env)
     srv = start_shim(ns.upstream, host=ns.host, port=ns.port, text_only=ns.text_only,
                      replay_reasoning=ns.replay_reasoning, api_key=key, model_override=ns.model)
     info("Responses shim on http://%s:%d/v1 -> %s/chat/completions" % (ns.host, srv.server_address[1], ns.upstream))
@@ -1453,43 +1576,58 @@ def cmd_doctor(ns: argparse.Namespace) -> int:
     ctx = detect_context(models, model)
     row(True if ctx and ctx >= 32768 else None, "context window",
         "%s tokens%s" % (ctx or "unknown", "" if (ctx or 0) >= 32768 else ": cu-local needs >= 32k (use --context)"))
-    pr = probe_responses(endpoint, model, key)
+    pr, pc = probe_responses(endpoint, model, key), None
+    if probe_outcome(pr) in ("slow", "busy"):
+        # Overloaded, still loading the model, or a route that never works? Once chat works, ask again to find out.
+        pc = probe_chat(endpoint, model, key)
+        if pc.get("ok"):
+            pr = probe_responses(endpoint, model, key, timeout=60, attempts=1)
     if pr.get("ok"):
         row(True, "native /responses + tools", "%.1fs" % pr["seconds"])
         mode = "native"
     else:
         row(None, "native /responses + tools", "%s -> will use the built-in shim" % pr.get("reason"))
         mode = "shim"
-    pc = probe_chat(endpoint, model, key)
+    pc = pc or probe_chat(endpoint, model, key)
     row(pc.get("ok") if mode == "shim" else (pc.get("ok") or None), "chat tool calling",
         "%.1fs" % pc["seconds"] if pc.get("ok") else str(pc.get("reason") or pc.get("detail")))
-    pi = probe_chat(endpoint, model, key, image=True)
-    vision = bool(pi.get("ok"))
-    row(True if vision else None, "image input", "ok" if vision else "no vision: will run --text-only")
-
     if mode == "shim" and not pc.get("ok"):
         print("\nBoth endpoint tool checks failed. Check the server settings and retry.")
         return 1
+    pi, checked = probe_chat(endpoint, model, key, image=True), True
+    if probe_outcome(pi, image=True) in ("slow", "busy"):
+        # The same question: does the server fail on images only, or on everything right now?
+        checked = bool(probe_chat(endpoint, model, key).get("ok"))
+        if checked:
+            pi = probe_chat(endpoint, model, key, image=True, timeout=60)
+    why = pi.get("reason") or "it answered %r" % pi.get("answer")
+    if checked:
+        text_only = not pi.get("ok")
+        row(None if text_only else True, "image input", "no vision (%s): will run --text-only" % why if text_only else "ok")
+    else:
+        text_only = settings.text_only  # what is saved for this endpoint and model, if anything
+        row(None, "image input", "%s: could not check, %s" % (
+            why, "keeping --text-only" if text_only else "images stay on (--text-only turns them off)"))
 
     flags = ["--endpoint", endpoint, "--model", model]
     if settings.api_key_env:
         flags.extend(["--api-key-env", settings.api_key_env])
-    if mode == "shim":
-        flags.extend(["--shim", "on"])
-    if not vision:
+    flags.extend(["--shim", "on" if mode == "shim" else "off"])
+    if text_only:
         flags.append("--text-only")
     print('\nRecommended: cu-local run %s "<task>"' % shlex.join(flags))
     if ns.save:
         with edit_user_config() as cfg:
             cfg.update({"endpoint": endpoint, "model": model, "shim": "on" if mode == "shim" else "off",
-                        "text_only": not vision})
+                        "text_only": text_only})
             for field, value in (("api_key_env", settings.api_key_env), ("context", ctx or settings.context)):
                 if value is None:
                     cfg.pop(field, None)
                 else:
                     cfg[field] = value
         print("Saved to %s" % USER_CONFIG)
-    print("\n%s" % ("All checks passed." if not fatal else "Some checks failed (see ✗ above)."))
+    print("\n%s" % ("Some checks failed (see ✗ above)." if fatal else "All checks passed." if checked else
+                    "Nothing failed, but image input could not be checked. Run doctor again later."))
     return 1 if fatal else 0
 
 
@@ -1511,7 +1649,10 @@ def bench_verify(task: str, d: str, last: str, token: str) -> bool:
     if task == "finder":
         return os.path.isdir(os.path.join(d, "renamed")) and not os.path.exists(os.path.join(d, "made"))
     if task == "calculator":
-        answer = last.strip()
+        # Judge the number, not its dressing: invisible marks copied from the display, markdown, quotes, a full stop.
+        dressing = " \t\r\n*_`\"'“”‘’"
+        answer = re.sub("[\u061c\u200b-\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff]", "", last).strip()
+        answer = answer.strip(dressing).removesuffix(".").rstrip(dressing)
         groups = (("441", "052", "127"), ("44", "10", "52", "127"))
         return answer == "441052127" or any(
             answer == sep.join(parts) for parts in groups for sep in (",", ".", " ", "\u00a0", "\u202f", "'", "’")
@@ -1525,6 +1666,7 @@ def bench_verify(task: str, d: str, last: str, token: str) -> bool:
 
 
 def _kill_group(p: "subprocess.Popen[Any]") -> None:
+    """Stop a task's whole process group. Must not raise: the bench still has results to write."""
     try:
         os.killpg(p.pid, signal.SIGTERM)
         deadline = time.monotonic() + 10
@@ -1532,10 +1674,13 @@ def _kill_group(p: "subprocess.Popen[Any]") -> None:
             p.poll()  # Reap the leader so its zombie cannot keep an empty group visible.
             os.killpg(p.pid, 0)
             time.sleep(0.05)
-        os.killpg(p.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
-    p.wait()
+    except (ProcessLookupError, PermissionError):
+        pass  # macOS reports EPERM, not ESRCH, while the last members are exiting or zombies
+    finally:  # also when Ctrl-C or a signal cuts the wait short
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(p.pid, signal.SIGKILL)
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        p.wait(10)
 
 
 BENCH_APPS = ("Calculator", "TextEdit")
@@ -1553,9 +1698,21 @@ def _quit_apps(enabled: bool) -> None:
 
 
 def cmd_bench(ns: argparse.Namespace, extra: List[str]) -> int:
+    # The workers run in their own sessions, so a closed terminal does not reach them: stop them from here.
+    stops = [signal.SIGTERM]
+    if signal.getsignal(signal.SIGHUP) != signal.SIG_IGN:  # ignored under nohup: keep it that way
+        stops.append(signal.SIGHUP)
+
+    launching, stopped_by = False, []
+
     def on_term(signum: int, _frame: Any) -> None:
-        raise SystemExit(128 + signum)  # unwinds through the worker cleanup
-    signal.signal(signal.SIGTERM, on_term)
+        for sig in stops:  # a closing terminal can send SIGHUP twice: a repeat must not cut the cleanup short
+            signal.signal(sig, signal.SIG_IGN)
+        stopped_by.append(signum)
+        if not launching:  # else the loop below stops, once it holds the worker it has to clean up
+            raise SystemExit(128 + signum)  # unwinds through the worker cleanup
+    for sig in stops:
+        signal.signal(sig, on_term)
     tasks = [t.strip() for t in ns.tasks.split(",") if t.strip()]
     if ns.repeats < 1 or ns.timeout < 1:
         die("--repeats and --timeout must both be positive")
@@ -1604,9 +1761,13 @@ def cmd_bench(ns: argparse.Namespace, extra: List[str]) -> int:
             t0 = time.time()
             with open(os.path.join(d, "events.jsonl"), "w") as out, open(os.path.join(d, "stderr.txt"), "w") as err:
                 # Own process group, so a timeout also stops Codex and the Computer Use server.
-                p = subprocess.Popen(argv, stdout=out, stderr=err, start_new_session=True)
+                launching = True
+                p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=out, stderr=err, start_new_session=True)
                 rc = 124
                 try:
+                    launching = False
+                    if stopped_by:
+                        raise SystemExit(128 + stopped_by[0])
                     rc = p.wait(timeout=ns.timeout)
                 except subprocess.TimeoutExpired:
                     pass
@@ -1664,7 +1825,7 @@ def add_endpoint_args(p: argparse.ArgumentParser) -> None:
 
 def add_run_args(p: argparse.ArgumentParser) -> None:
     add_endpoint_args(p)
-    p.add_argument("--shim", choices=["auto", "on", "off"], help="Responses->Chat shim (default auto: probe once)")
+    p.add_argument("--shim", choices=["auto", "on", "off"], help="Responses->Chat shim (default auto: probe, then remember the answer)")
     p.add_argument("--text-only", action="store_true", help="model has no vision; never send images")
     p.add_argument("--context", type=int, help="context window to tell Codex (default: from /v1/models, else 131072)")
     p.add_argument("--effort", choices=["none", "low", "medium", "high"],
@@ -1688,7 +1849,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     add_run_args(p)
     p.add_argument("--cwd", help="working directory for Codex (default ~/.cu-local/work)")
     p.add_argument("-v", "--verbose", action="store_true")
-    p.add_argument("task_pos", nargs="?", metavar="TASK", help="what to do, in plain language")
+    p.add_argument("task_pos", nargs="?", metavar="TASK", help="what to do, in plain language (- reads it from stdin)")
     p.add_argument("--task", help=argparse.SUPPRESS)
 
     p = sub.add_parser("doctor", help="check this Mac and an endpoint, recommend settings")
