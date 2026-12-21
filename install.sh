@@ -42,8 +42,12 @@ else
   curl -fsSL "$REPO_RAW/cu_local.py" -o "$TMP"
 fi
 chmod 0755 "$TMP"
-# Validate before replacing a working install.
-VERSION=$(python3 "$TMP" --version) || { echo "downloaded cu-local failed to run; nothing changed" >&2; exit 1; }
+# Validate before replacing a working install. An empty file runs too, but prints no version.
+VERSION=$(python3 "$TMP" --version) || VERSION=""
+case "$VERSION" in
+  "cu-local "*) ;;
+  *) echo "downloaded cu-local failed to run; nothing changed" >&2; exit 1 ;;
+esac
 mv -f "$TMP" "$BIN/cu-local"
 trap - EXIT INT TERM
 

@@ -15,13 +15,22 @@ class EndpointProfileTests(unittest.TestCase):
             other = settings(endpoint="https://second.invalid/v1")
             self.assertIsNone(other.api_key_env)
             self.assertIsNone(other.model)
-            self.assertEqual((other.context, other.shim, other.text_only), (None, "auto", False))
+            self.assertEqual((other.context_for(None), other.shim, other.text_only), (None, "auto", False))
             same = settings(endpoint="https://first.invalid/v1")
-            self.assertEqual((same.api_key_env, same.model, same.context), ("FIRST_KEY", "alpha", 4096))
+            self.assertEqual((same.api_key_env, same.model, same.context_for(None)), ("FIRST_KEY", "alpha", 4096))
             model = settings(model="beta")
             self.assertEqual(model.api_key_env, "FIRST_KEY")
-            self.assertEqual((model.context, model.shim, model.text_only), (None, "auto", False))
+            self.assertEqual((model.context_for(None), model.shim, model.text_only), (None, "auto", False))
             self.assertEqual(settings(endpoint="https://second.invalid/v1", api_key_env="SECOND_KEY").api_key_env, "SECOND_KEY")
+
+    def test_flags_override_saved_values_in_both_directions(self):
+        for saved in (True, False):
+            cfg = dict(endpoint="https://first.invalid/v1", model="alpha", text_only=saved, api_key_env="FIRST_KEY")
+            with patch.object(cu, "load_user_config", return_value=cfg), patch.dict(cu.os.environ, {}, clear=True):
+                for flag, result in ((None, saved), (True, True), (False, False)):
+                    self.assertEqual(cu.Settings(argparse.Namespace(text_only=flag)).text_only, result)
+                for flag, result in ((None, "FIRST_KEY"), ("OTHER", "OTHER"), ("", None)):
+                    self.assertEqual(cu.Settings(argparse.Namespace(api_key_env=flag)).api_key_env, result)
 
     def test_doctor_recommends_explicit_key_and_keeps_known_context(self):
         import contextlib

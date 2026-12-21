@@ -58,3 +58,16 @@ class ToolIdentityTests(unittest.TestCase):
                 with self.subTest(tools=tools, ref=ref):
                     chat, _ = cu.translate_request({"input": "x", "tools": tools, "tool_choice": dict(ref, type="function")})
                     self.assertEqual(chat["tool_choice"]["function"]["name"], "f")
+
+    def test_instructions_of_a_namespace_reach_the_model_once(self):
+        def system(text):
+            tools = [{"type": "namespace", "name": "cua", "description": text, "tools": [
+                {"type": "function", "name": "js", "description": "Run code."}, {"type": "function", "name": "reset"}]}]
+            chat = cu.translate_request({"instructions": "Be brief.", "input": "hi", "tools": tools})[0]
+            # Not in the tool: some servers limit the length of a description.
+            self.assertEqual([t["function"].get("description") for t in chat["tools"]], ["Run code.", None])
+            return chat["messages"][0]["content"]
+
+        self.assertEqual(system("Read the screen first."), "Be brief.\n\nInstructions for the cua tools:\nRead the screen first.")
+        for filler in ("Tools in the cua namespace.", "", None):
+            self.assertEqual(system(filler), "Be brief.")

@@ -28,7 +28,7 @@ Codex tunes its prompts per model through catalog entries. cu-local clones the e
 | `tool_mode` | `direct` | `code_mode_only` needs OpenAI's runtime |
 | `supports_search_tool` | `false` | server-side `tool_search` is OpenAI-only, and vLLM rejects the payload |
 | `multi_agent_version`, `web_search_tool_type`, `apply_patch_tool_type` | removed | Codex rejects `null` for these |
-| `context_window`, `auto_compact_token_limit` | from `/v1/models` or `--context` | so Codex compacts before your server truncates |
+| `context_window`, `auto_compact_token_limit` | from `--context`, else the smaller of what `/v1/models` says and what is saved (`doctor --context N --save`) | so Codex compacts before your server truncates |
 | `truncation_policy.limit` | up to 10k tokens, or context/8 | caps a single accessibility-tree dump |
 | `input_modalities` | `["text"]` with `--text-only` | Codex then never sends screenshots |
 
@@ -36,7 +36,7 @@ Keeping Sol's instructions matters. With generic fallback instructions, DeepSeek
 
 ## The shim (Responses → Chat Completions)
 
-The shim is stateless: Codex sends `store: false` and the full history on every request.
+The shim is stateless: Codex sends `store: false` and the full history on every request. A model request (POST) that a browser sends for a page on another site gets a 403, so that no web page can use your API key through it. `cu-local shim --allow-origin ORIGIN` makes an exception.
 
 | Responses input | Chat Completions message |
 |---|---|
@@ -44,9 +44,10 @@ The shim is stateless: Codex sends `store: false` and the full history on every 
 | later `developer` messages | `user` message wrapped in `<developer>` |
 | `user` with `input_text` / `input_image` | `user` with `text` / `image_url` parts |
 | `reasoning` items | dropped, or `reasoning_content` with `--replay-reasoning` |
-| `function_call` (with `namespace`) | assistant `tool_calls`, name `namespace__name` |
+| `function_call` (with `namespace`) | assistant `tool_calls`, name `namespace__name`; arguments that are not a JSON object are wrapped as `{"_malformed_arguments": "…"}`, because many servers refuse the whole request over them |
 | `function_call_output` with images | `tool` message (text), then a `user` message carrying the images |
-| `namespace` tools | flattened to `namespace__name` functions (shortened with a hash over 64 characters; `_2` is added if the name is taken) |
+| `namespace` tools | flattened to `namespace__name` functions (shortened with a hash over 64 characters; `_2` is added if the name is taken); the namespace's description is added to the `system` message |
+| `reasoning.effort` | `reasoning_effort`, left out, with a note, once the server says (HTTP 400 or 422) that it or the model has no such setting; a refused value is reported |
 | `custom`, `web_search` tools | dropped |
 
 | Chat stream delta | Responses events |

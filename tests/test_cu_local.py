@@ -2,14 +2,21 @@
 
 Run: python3 -m unittest discover -s tests -v
 """
+import contextlib
 import http.server
 import importlib.util
 import json
 import os
 import sys
+import tempfile
 import threading
 import unittest
 import urllib.request
+
+# The settings, servers and proxies of whoever runs the tests must not reach them, nor the tests a real ~/.cu-local.
+for _name in [n for n in os.environ if n.startswith("CU_") or n.lower().endswith("_proxy")]:
+    del os.environ[_name]
+os.environ["CU_LOCAL_HOME"] = os.path.join(tempfile.gettempdir(), "cu-local-tests-%d" % os.getpid())  # does not exist
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 spec = importlib.util.spec_from_file_location("cu_local", os.path.join(HERE, "..", "cu_local.py"))
@@ -28,6 +35,46 @@ def fake_profile(**over):
     }
     p.update(over)
     return p
+
+
+@contextlib.contextmanager
+def running_shim(reply, **options):
+    """Run the real shim in front of a fake server on this machine.
+
+    reply(request) gets {"path", "headers", "body"} and returns (status, bytes) or (status, bytes, extra headers).
+    Yields the base URL of the shim and the list of requests the server got."""
+    seen = []
+
+    class Upstream(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def answer(self):
+            raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            seen.append({"path": self.path, "headers": self.headers, "body": json.loads(raw) if raw else None})
+            status, body, *extra = reply(seen[-1])
+            self.send_response(status)
+            for k, v in dict({"Content-Length": str(len(body))}, **(extra[0] if extra else {})).items():
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(body)
+        do_GET = do_POST = answer
+
+    up = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
+    settings = dict(dict(text_only=False, replay_reasoning=False, api_key=None, model_override=None, log=None), **options)
+    shim = cu.ShimServer(("127.0.0.1", 0), "http://127.0.0.1:%d/v1" % up.server_address[1], **settings)
+    for server in (up, shim):  # a short interval, because shutdown() waits for it
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
+    try:
+        yield "http://127.0.0.1:%d/v1" % shim.server_address[1], seen
+    finally:
+        for server in (shim, up):
+            server.shutdown()
+            server.server_close()
+
+
+def chat_reply(content="ok", finish="stop"):
+    return json.dumps({"choices": [{"message": {"content": content}, "finish_reason": finish}]}).encode()
 
 
 class CatalogTests(unittest.TestCase):
@@ -172,7 +219,7 @@ class TranslateRequestTests(unittest.TestCase):
         roles = [m["role"] for m in chat["messages"]]
         self.assertEqual(roles, ["system", "user", "assistant", "tool", "user", "user", "assistant"])
         m = chat["messages"]
-        self.assertEqual(m[0]["content"], "SYS1\n\nSYS2")
+        self.assertEqual(m[0]["content"], "SYS1\n\nSYS2\n\nInstructions for the mcp__cua_repl tools:\nui")
         self.assertEqual(m[2]["tool_calls"][0]["function"]["name"], "mcp__cua_repl__js")
         self.assertEqual(m[2]["tool_calls"][0]["id"], "c1")
         self.assertEqual(m[3]["tool_call_id"], "c1")

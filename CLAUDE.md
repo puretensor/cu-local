@@ -6,7 +6,7 @@ Runs OpenAI Codex Computer Use (the `cua_repl` MCP server from the user's own Ch
 - Test: `python3 -m unittest discover -s tests -v` (offline, Linux or macOS, Python 3.9+)
 - Run: `./cu_local.py run --endpoint http://HOST:PORT/v1 "task"` (macOS + ChatGPT.app only)
 - Doctor: `./cu_local.py doctor --endpoint URL [--save]`
-- Bench: `./cu_local.py bench --endpoint URL --repeats 2` (writes `~/.cu-local/bench/<ts>/results.json`)
+- Bench: `./cu_local.py bench --endpoint URL --repeats 2` (writes `~/cu-local-bench/<ts>/results.json`)
 - Shim only: `./cu_local.py shim --upstream URL --port 8077`
 - Leak scan: `scripts/leak-scan.sh` (must be clean before any push to the public repo)
 

@@ -14,7 +14,7 @@ class UpstreamResetTests(unittest.TestCase):
         handler.headers = {"Content-Length": str(len(body))}
         handler.rfile = io.BytesIO(body)
         handler.wfile = io.BytesIO()
-        handler.server = SimpleNamespace(api_key=None, upstream="http://test.invalid/v1", timeout=2,
+        handler.server = SimpleNamespace(no_effort=set(), api_key=None, upstream="http://test.invalid/v1", timeout=2,
                                          text_only=False, replay_reasoning=False, model_override=None)
         handler.send_response = handler.send_header = handler.end_headers = lambda *args: None
         with patch.object(cu.urllib.request.OpenerDirector, "open", return_value=io.BytesIO()), patch.object(

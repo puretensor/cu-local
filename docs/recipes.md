@@ -63,10 +63,10 @@ Then follow the Spark flags above (`--text-only` unless your build maps the visi
 ```bash
 OLLAMA_HOST=0.0.0.0:11434 OLLAMA_CONTEXT_LENGTH=32768 ollama serve
 ollama pull qwen3-vl:8b
-cu-local doctor --endpoint http://SERVER:11434/v1 --model qwen3-vl:8b --save
+cu-local doctor --endpoint http://SERVER:11434/v1 --model qwen3-vl:8b --context 32768 --save
 ```
 
-Ollama's `/v1/responses` also drops namespaced tools, so cu-local uses the shim over `/v1/chat/completions`. Set the context explicitly: Ollama's `/v1/models` doesn't report it. Small models work as a smoke test, but they succeed far less often than DeepSeek-class models on multi-step tasks.
+Ollama's `/v1/responses` also drops namespaced tools, so cu-local uses the shim over `/v1/chat/completions`. Pass `--context` with the same number as `OLLAMA_CONTEXT_LENGTH`: Ollama's `/v1/models` doesn't report it, and when a request is too long, Ollama drops the oldest messages without an error. Small models work as a smoke test, but they succeed far less often than DeepSeek-class models on multi-step tasks.
 
 ## llama.cpp with any GGUF — tested
 
