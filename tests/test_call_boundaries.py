@@ -59,12 +59,25 @@ class CallBoundaryTests(unittest.TestCase):
         self.assertEqual(calls([delta("f", self.X, index=0, id="s"), delta("f", self.Y, index=0, id="s")]),
                          [(None, "f", self.X), (None, "f", self.Y)])
 
+    def test_joined_deltas_of_one_call(self):  # a gateway that puts several deltas into one chunk
+        self.assertEqual(calls([delta("f", '{"x"', index=0, id="a"), delta("f", ":1}", index=0, id="a")]), [(None, "f", self.X)])
+
+    def test_names_in_one_chunk_are_separate_calls(self):
+        self.assertEqual(calls([delta("f", "", id="s"), delta("f", "", id="s")]), [(None, "f", "{}")] * 2)
+        self.assertEqual(calls([delta("f", '{"x"', id="s"), delta("f", '{"y"', id="s")], [delta(None, ":1}", id="s"), delta(None, ":2}", id="s")]),
+                         [(None, "f", self.X), (None, "f", self.Y)])
+
     def test_id_finds_its_call_when_the_index_does_not(self):
         for index in ({}, {"index": 0}):  # sent only once, or counted from zero in every chunk
             with self.subTest(index=index):
                 self.assertEqual(calls([delta("f", "", index=0, id="a"), delta("g", "", index=1, id="b")],
                                        delta(None, self.Y, id="b", **index), delta(None, self.X, id="a", **index)),
                                  [(None, "f", self.X), (None, "g", self.Y)])
+
+    def test_id_decides_where_the_index_is_taken(self):  # names on every delta, and an index counted anew in every chunk
+        self.assertEqual(calls([delta("f", "", index=0, id="a"), delta("g", "", index=1, id="b")],
+                               delta("g", self.Y, index=0, id="b"), delta("f", self.X, index=0, id="a")),
+                         [(None, "f", self.X), (None, "g", self.Y)])
 
     def test_arguments_as_an_object(self):
         self.assertEqual([json.loads(c[2]) for c in calls(delta("f", {"x": 1}, index=0, id="a"))], [{"x": 1}])

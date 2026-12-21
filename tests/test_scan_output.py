@@ -1,5 +1,6 @@
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -61,6 +62,7 @@ class LeakScanOutputTests(unittest.TestCase):
             self.assertEqual((code, out), (0, "clean"))
             self.assertIn("no private terms", err)
 
+    @unittest.skipUnless(shutil.which("git"), "needs git")
     def test_scan_of_nothing_is_not_clean(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo, copy = Path(tmp, "repo"), Path(tmp, "repo", "ignored", "copy")

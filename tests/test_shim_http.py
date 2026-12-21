@@ -43,8 +43,42 @@ class ShimHttpTests(unittest.TestCase):
                 with self.subTest(origin=origin):
                     self.assertEqual(self.post(url, "/v1/responses", body, **{"Origin": origin, "Content-Type": "text/plain"})[1].status, 403)
             self.assertEqual(seen, [])
-            for origin in ("http://localhost:3000", "http://127.0.0.1:8080"):  # a page of the user's own
+            for origin in ("http://localhost:3000", "http://127.0.0.1:8080", "http://tauri.localhost", "app://obsidian.md", "vscode-webview://1a2b"):  # a page of the user's own
                 self.assertEqual(self.post(url, "/v1/responses", body, Origin=origin)[1].status, 200)
+
+    def test_origin_can_be_allowed(self):
+        for allowed, status in (((), 403), (("http://gpu-box:3000",), 200), (("*",), 200), (("http://gpu-box",), 403)):
+            with self.subTest(allowed=allowed), running_shim(lambda r: (200, chat_reply()), allow_origins=allowed) as (url, _):
+                self.assertEqual(self.post(url, "/v1/responses", b'{"input": "hi"}', Origin="http://gpu-box:3000")[1].status, status)
+
+    def test_see_other_is_followed(self):  # Modal answers a slow request with 303 and the address of the result
+        def reply(request):
+            return (200, chat_reply()) if "result=1" in request["path"] else (303, b"", {"Location": "/v1/chat/completions?result=1"})
+        srv = cu.http.server
+        class Upstream(srv.BaseHTTPRequestHandler):
+            def answer(self):
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                status, body, *headers = reply({"path": self.path})
+                self.send_response(status)
+                for k, v in (headers[0] if headers else {}).items():
+                    self.send_header(k, v)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            do_GET = do_POST = answer
+            def log_message(self, *_):
+                pass
+        with srv.ThreadingHTTPServer(("127.0.0.1", 0), Upstream) as up:
+            cu.threading.Thread(target=up.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
+            try:
+                self.assertEqual(cu.probe_outcome(cu.probe_responses("http://127.0.0.1:%d/v1" % up.server_address[1], "m")), "no")
+                self.assertEqual(cu.http_json("http://127.0.0.1:%d/v1/x" % up.server_address[1], {"a": 1})[0], 200)
+            finally:
+                up.shutdown()
+
+    def test_log_that_cannot_be_written_costs_no_reply(self):
+        with running_shim(lambda r: (200, chat_reply()), log="/dev/null/shim.log") as (url, _):
+            self.assertEqual(cu.http_json(url + "/responses", {"input": "hi"})[0], 200)
 
     def test_models_errors_keep_their_status(self):
         for status, shown in ((401, 401), (404, 404), (503, 503)):

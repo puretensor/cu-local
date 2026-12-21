@@ -13,9 +13,10 @@ class ShimRequestTests(unittest.TestCase):
             return 200, chat_reply()
 
         with running_shim(ollama) as (url, seen):
+            cu.http_json(url + "/responses", {"input": "hi", "reasoning": {"effort": "low"}})
             code, data = cu.http_json(url + "/responses", {"input": "hi", "reasoning": {"effort": "low"}})
         self.assertEqual((code, data["status"]), (200, "completed"))
-        self.assertEqual([r["body"].get("reasoning_effort") for r in seen], ["low", None])
+        self.assertEqual([r["body"].get("reasoning_effort") for r in seen], ["low", None, None])  # and remembered
 
     def test_other_refusals_are_passed_on_at_once(self):
         for message, effort in (("context length exceeded", "low"), ("does not support thinking", None)):
@@ -41,3 +42,16 @@ class ShimRequestTests(unittest.TestCase):
             self.assertEqual(seen, [])
             for body in ({"reasoning": ""}, {"reasoning": []}, {"tools": {}}):  # empty means "none", whatever the type
                 self.assertEqual(cu.http_json(url + "/responses", dict(body, input="hi"))[0], 200)
+
+    def test_only_a_missing_effort_setting_is_worked_around(self):
+        for text, missing in (('"small-vl" does not support thinking', True), ("Unrecognized request argument supplied: reasoning_effort", True),
+                              ("Unsupported parameter: 'reasoning_effort' is not supported with this model.", True),
+                              ("[{'type': 'extra_forbidden', 'loc': ('body', 'reasoning_effort'), 'msg': 'Extra inputs are not permitted'}]", True),
+                              ("UnsupportedParamsError: x does not support parameters: ['reasoning_effort'], for model=y", True),
+                              ("Model x does not support parameter reasoningEffort.", True),
+                              ("[{'type': 'literal_error', 'loc': ('body', 'reasoning_effort'), 'msg': \"Input should be 'low', 'medium' or 'high'\"}]", False),
+                              ("Unsupported value: 'reasoning_effort' does not support 'none' with this model. Supported values are: 'low'.", False),
+                              ("`reasoning_effort` must be one of `none` or `default`", False),
+                              ("Expected `thinking` or `redacted_thinking`, but found `tool_use`", False), ("context too long", False)):
+            with self.subTest(text=text):
+                self.assertEqual(cu.lacks_effort(text), missing)

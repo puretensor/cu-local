@@ -12,7 +12,7 @@ class ShimErrorPrivacyTests(unittest.TestCase):
             with self.subTest(stream=stream):
                 handler = object.__new__(cu.ShimHandler)
                 body = json.dumps({"model": "demo", "input": "test", "stream": stream}).encode()
-                handler.server = SimpleNamespace(api_key="fixture-key", upstream="http://test.invalid/v1",
+                handler.server = SimpleNamespace(no_effort=set(), api_key="fixture-key", upstream="http://test.invalid/v1",
                                                  timeout=2, text_only=False, replay_reasoning=False, model_override=None)
                 handler.headers = {"Content-Length": str(len(body))}
                 handler.path = "/v1/responses"

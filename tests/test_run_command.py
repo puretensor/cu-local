@@ -60,15 +60,30 @@ class RunCommandTests(unittest.TestCase):
         for task in ("open Notes", "-v is broken, fix it", "review"):
             argv = self.run_cli("--shim", "off", "--task=" + task, "--", "-i", "receipt.png")[0]
             self.assertEqual(argv[-4:], ["-i", "receipt.png", "--", task])
+        self.assertEqual(self.run_cli("--shim", "off", "t", "--", "-i", "a.png", "--")[0][-4:], ["-i", "a.png", "--", "t"])
 
     def test_codex_never_asks_a_proxy_for_the_shim(self):
-        for env, expected in (({}, "127.0.0.1"), ({"NO_PROXY": "gpu.lan"}, "gpu.lan"), ({"no_proxy": "gpu.lan"}, "gpu.lan")):
+        ours = ["localhost", "127.0.0.1", "::1"]
+        for env, expected in (({}, {"NO_PROXY": ours, "no_proxy": ours}), ({"NO_PROXY": "a.lan"}, {"NO_PROXY": ["a.lan"] + ours}),
+                              ({"NO_PROXY": "", "no_proxy": "b.lan"}, {"NO_PROXY": ours, "no_proxy": ["b.lan"] + ours}),
+                              ({"NO_PROXY": "*.corp.lan"}, {"NO_PROXY": ["*.corp.lan"] + ours}), ({"NO_PROXY": "*"}, {"NO_PROXY": ["*"]})):
             with self.subTest(env=env):
                 child = self.run_cli("--shim", "on", "t", env=dict(env, HTTP_PROXY="http://proxy.invalid:3128"))[1]
-                for name in ("NO_PROXY", "no_proxy"):
-                    self.assertIn("127.0.0.1", child[name].split(","))
-                    self.assertIn(expected, child[name].split(","))
-        self.assertEqual(self.run_cli("--shim", "on", "t", env={"NO_PROXY": "*"})[1]["NO_PROXY"], "*")
+                self.assertEqual({k: v.split(",") for k, v in child.items() if k.lower() == "no_proxy"}, expected)
+
+    def test_notes_about_the_context_fit_the_run(self):
+        saved = {"endpoint": URL, "model": "m", "shim": "off"}
+        self.assertIn("doctor --context N --save", self.run_cli("t", saved=saved)[3])
+        self.assertNotIn("--save", self.run_cli("--shim", "off", "t")[3])  # would change the settings of another server
+        err = self.run_cli("t", saved=dict(saved, context=131072), listed=[{"id": "m", "max_model_len": 32768}])[3]
+        self.assertIn("the saved 131072 is not used", err)
+
+    def test_malformed_saved_context_is_named(self):
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()) as err, patch.object(
+            cu, "load_user_config", return_value={"endpoint": URL, "context": "128k"}
+        ):
+            cu.Settings(argparse.Namespace())
+        self.assertIn("128k", err.getvalue())
 
     def test_shim_and_its_home_live_exactly_as_long_as_codex(self):
         seen = {}
@@ -105,16 +120,12 @@ class LocalServerTests(unittest.TestCase):
 
 class SettingsLockTests(unittest.TestCase):
     def test_settings_are_saved_where_files_cannot_be_locked(self):
-        class NoLocks:
-            LOCK_EX = 2
-
-            def flock(self, *_):
-                raise OSError(45, "Operation not supported")
-
-        for fcntl in (None, NoLocks()):  # Windows, and some network file systems
-            with self.subTest(fcntl=fcntl), tempfile.TemporaryDirectory() as tmp, patch.object(cu, "STATE", tmp), patch.object(
+        import fcntl  # noqa: F401  (this test needs the real one)
+        for broken in (patch("fcntl.flock", side_effect=OSError(45, "Operation not supported")),  # some network file systems
+                       patch.dict(cu.sys.modules, {"fcntl": None})):  # Windows
+            with broken, tempfile.TemporaryDirectory() as tmp, patch.object(cu, "STATE", tmp), patch.object(
                 cu, "USER_CONFIG", os.path.join(tmp, "config.json")
-            ), patch.dict(cu.sys.modules, {"fcntl": fcntl}):
+            ):
                 with cu.edit_user_config() as cfg:
                     cfg["model"] = "m"
                 self.assertEqual(cu.load_user_config(), {"model": "m"})
@@ -127,3 +138,8 @@ class ProbeTests(unittest.TestCase):
                 result = cu.probe_responses(URL, "m", effort=effort)
             self.assertEqual(call.call_args.args[1]["reasoning"], {"effort": effort})
             self.assertEqual((cu.probe_outcome(result), result["detail"]), ("no", "does not support thinking"))
+
+    def test_redirected_route_is_settled(self):
+        with patch.object(cu, "http_json", side_effect=cu.Redirected("the server redirects to /")) as call:
+            self.assertEqual(cu.probe_outcome(cu.probe_responses(URL, "m")), "no")
+        self.assertEqual(call.call_count, 1)

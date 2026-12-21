@@ -219,7 +219,7 @@ class TranslateRequestTests(unittest.TestCase):
         roles = [m["role"] for m in chat["messages"]]
         self.assertEqual(roles, ["system", "user", "assistant", "tool", "user", "user", "assistant"])
         m = chat["messages"]
-        self.assertEqual(m[0]["content"], "SYS1\n\nSYS2")
+        self.assertEqual(m[0]["content"], "SYS1\n\nSYS2\n\nInstructions for the mcp__cua_repl tools:\nui")
         self.assertEqual(m[2]["tool_calls"][0]["function"]["name"], "mcp__cua_repl__js")
         self.assertEqual(m[2]["tool_calls"][0]["id"], "c1")
         self.assertEqual(m[3]["tool_call_id"], "c1")

@@ -78,3 +78,7 @@ class SchemaAlternativesTests(unittest.TestCase):
                 out = cu.flatten_schema({"oneOf": [{"$ref": ref}, {"properties": {"b": {"type": "integer"}}}],
                                          "$defs": {"Node": node, "Self": {"$ref": "#/$defs/Self"}}})
                 self.assertEqual(out["properties"]["b"], {"type": "integer"})
+
+    def test_keywords_next_to_a_dead_reference_count(self):
+        out = cu.flatten_schema({"oneOf": [{"$ref": "#/definitions/Gone", "properties": {"text": {"type": "string"}}, "required": ["text"]}]})
+        self.assertEqual((out["properties"], out["required"]), ({"text": {"type": "string"}}, ["text"]))

@@ -60,11 +60,14 @@ class ToolIdentityTests(unittest.TestCase):
                     self.assertEqual(chat["tool_choice"]["function"]["name"], "f")
 
     def test_instructions_of_a_namespace_reach_the_model_once(self):
-        def descriptions(text):
+        def system(text):
             tools = [{"type": "namespace", "name": "cua", "description": text, "tools": [
                 {"type": "function", "name": "js", "description": "Run code."}, {"type": "function", "name": "reset"}]}]
-            return [t["function"].get("description") for t in cu.translate_tools(tools)[0]]
+            chat = cu.translate_request({"instructions": "Be brief.", "input": "hi", "tools": tools})[0]
+            # Not in the tool: some servers limit the length of a description.
+            self.assertEqual([t["function"].get("description") for t in chat["tools"]], ["Run code.", None])
+            return chat["messages"][0]["content"]
 
-        self.assertEqual(descriptions("Read the screen first."), ["Read the screen first.\n\nRun code.", None])
-        for filler in (None, "", "Tools in the cua namespace."):
-            self.assertEqual(descriptions(filler), ["Run code.", None])
+        self.assertEqual(system("Read the screen first."), "Be brief.\n\nInstructions for the cua tools:\nRead the screen first.")
+        for filler in ("Tools in the cua namespace.", "", None):
+            self.assertEqual(system(filler), "Be brief.")

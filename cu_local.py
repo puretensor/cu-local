@@ -37,7 +37,7 @@ import urllib.parse
 import uuid
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
-__version__ = "1.1.43"
+__version__ = "1.1.44"
 
 # --------------------------------------------------------------------------- paths
 
@@ -325,6 +325,10 @@ def screen_locked() -> Optional[bool]:
 
 # --------------------------------------------------------------------------- HTTP helpers
 
+class Redirected(urllib.error.URLError):
+    """The server answered with a redirect that must not be followed."""
+
+
 class EndpointRedirectHandler(urllib.request.HTTPRedirectHandler):
     http_error_308 = urllib.request.HTTPRedirectHandler.http_error_302  # Python 3.9 has no 308
 
@@ -336,9 +340,10 @@ class EndpointRedirectHandler(urllib.request.HTTPRedirectHandler):
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         old, new = self.origin(req.full_url), self.origin(newurl)
-        if req.get_method() == "POST" or (old[0], new[0], new[1]) == ("http", "https", old[1]):
+        # 303 asks for a GET of the result, as hosts such as Modal do for slow requests.
+        if (req.get_method() == "POST" and code != 303) or (old[0], new[0], new[1]) == ("http", "https", old[1]):
             # urllib would resend a POST without its body, and a GET without the key: a 405 or 401 that explains nothing.
-            raise urllib.error.URLError("the server redirects to %s: use that address in the endpoint URL" % newurl)
+            raise Redirected("the server redirects to %s (if it has moved there, change the endpoint URL)" % newurl)
         redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
         if redirected is not None and old != self.origin(redirected.full_url):
             redirected.remove_header("Authorization")
@@ -386,20 +391,20 @@ def http_json(url: str, body: Optional[Dict[str, Any]] = None, timeout: float = 
         return code, raw.decode("utf-8", "replace")
 
 
-def error_text(data: Any) -> str:
-    """What a server's error reply says, on one short line."""
+def error_text(data: Any, key: Optional[str] = None) -> str:
+    """What a server's error reply says, on one short line and without the API key."""
     if isinstance(data, dict):
         data = data.get("error") or data.get("detail") or data.get("message") or data
         if isinstance(data, dict):
             data = data.get("message") or data
-    return " ".join(str(data).split())[:200]
+    return " ".join(redact(str(data), key).split())[:200]  # cut last: a cut key would not be recognised
 
 
 def list_models(base_url: str, api_key: Optional[str] = None) -> List[Dict[str, Any]]:
     """The models a server lists. RuntimeError means that it answered with something else."""
     code, data = http_json(base_url.rstrip("/") + "/models", timeout=15, api_key=api_key)
     if code != 200:
-        raise RuntimeError("GET %s/models returned %s: %s" % (base_url, code, error_text(data)))
+        raise RuntimeError("GET %s/models returned %s: %s" % (base_url, code, error_text(data, api_key)))
     entries = data.get("data", data) if isinstance(data, dict) else data
     if entries is None:
         entries = []  # Ollama before 0.40.16, when it has no models
@@ -481,7 +486,8 @@ def _follow_ref(branch: Dict[str, Any], root: Dict[str, Any], followed: Tuple[st
         for key in urllib.parse.unquote(ref[2:]).split("/"):
             target = target.get(key.replace("~1", "/").replace("~0", "~")) if isinstance(target, dict) else None
         if ref in followed or not isinstance(target, dict):
-            return {}, followed  # a cycle, or a reference to nothing
+            # a cycle, or a reference to nothing: only what is written next to it counts
+            return {k: v for k, v in branch.items() if k != "$ref"}, followed
         followed += (ref,)
         branch = dict(target, **{k: v for k, v in branch.items() if k != "$ref"})
     return branch, followed
@@ -576,21 +582,19 @@ def translate_tools(tools: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], 
     names: Dict[str, Tuple[Optional[str], str]] = {}
     offered = set()
 
-    def add(fn: Dict[str, Any], ns: Optional[str], intro: str = "") -> bool:
+    def add(fn: Dict[str, Any], ns: Optional[str]) -> None:
         if fn.get("parameters") is not None and not isinstance(fn["parameters"], dict):
             raise ValueError("function parameters must be a JSON object")
         name = fn.get("name")
         if not name or (ns, name) in offered:
-            return False
+            return
         offered.add((ns, name))
         flat = _unused_wire_name(_flat(ns, name), names.keys())
         names[flat] = (ns, name)
         f = {"name": flat, "parameters": flatten_schema(fn.get("parameters") or {"type": "object", "properties": {}})}
-        desc = "\n\n".join(str(d) for d in (intro, fn.get("description")) if d)
-        if desc:
-            f["description"] = desc
+        if fn.get("description"):
+            f["description"] = fn["description"]
         out.append({"type": "function", "function": f})
-        return True
 
     for t in tools or []:
         if not isinstance(t, dict):
@@ -598,16 +602,23 @@ def translate_tools(tools: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], 
         if t.get("type") == "function":
             add(t, None)
         elif t.get("type") == "namespace":
-            # The instructions of an MCP server. Chat has no place for them but the description of a tool.
-            intro = str(t.get("description") or "").strip()
-            if re.fullmatch(r"Tools in the \S+ namespace\.", intro):
-                intro = ""  # what Codex writes when the server has none
             for inner in t.get("tools") or []:
                 if isinstance(inner, dict) and inner.get("type", "function") == "function":
-                    if add(inner, t.get("name") or None, intro):
-                        intro = ""
+                    add(inner, t.get("name") or None)
         # custom / web_search / file_search / etc. have no Chat equivalent: dropped.
     return out, names
+
+
+def namespace_instructions(tools: List[Dict[str, Any]]) -> List[str]:
+    """What MCP servers say about their tools. Chat has no field for it, and some servers limit the length of a tool
+    description, so it goes into the system message."""
+    out = []
+    for t in tools or []:
+        if isinstance(t, dict) and t.get("type") == "namespace" and t.get("tools"):
+            text = str(t.get("description") or "").strip()
+            if text and not re.fullmatch(r"Tools in the \S+ namespace\.", text):  # Codex's words when there are none
+                out.append("Instructions for the %s tools:\n%s" % (t.get("name") or "following", text))
+    return out
 
 
 def repair_tool_pairs(msgs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -796,6 +807,7 @@ def translate_request(req: Dict[str, Any], *, text_only: bool = False, replay_re
         # other item types (compaction markers, web_search_call, ...) carry nothing a chat model can use
     flush_assistant(); flush_images()
     msgs = repair_tool_pairs(msgs)
+    system_parts += namespace_instructions(req.get("tools") or [])
     if system_parts:
         msgs.insert(0, {"role": "system", "content": "\n\n".join(p for p in system_parts if p)})
 
@@ -827,6 +839,17 @@ def translate_request(req: Dict[str, Any], *, text_only: bool = False, replay_re
 
 class UpstreamError(RuntimeError):
     pass
+
+
+def lacks_effort(error: str) -> bool:
+    """Does an error say that the server or the model has no reasoning effort at all? A refused value is another
+    matter: the user has to know, and can pick one that the server takes."""
+    if re.search(r"(?i)does not support (?:thinking|reasoning\b(?![ _]?effort))", error):
+        return True
+    if re.search(r"(?i)value|literal|should be|must be|one of", error):
+        return False
+    no, name = r"(?:un(?:recognized|supported|known|expected)|extra|not (?:supported|permitted|allowed|support))", r"reasoning[ _]?effort"
+    return bool(re.search(r"(?is)%s.{0,80}%s|%s.{0,80}%s" % (no, name, name, no), error))
 
 
 def _is_json(text: str) -> bool:
@@ -986,7 +1009,10 @@ class StreamTranslator:
         if it is None or (current is not None and it is not current and not flat and _is_json(it["arguments"])):
             it = current
         if it is not None and it["_flat"] and flat:
-            if new_id and it["_upstream_id"] or it["_chunk"] == self.chunks:  # one chunk names a call once
+            if it["_chunk"] == self.chunks and not new_id and it["arguments"] and args.strip() and not (
+                    _is_json(it["arguments"]) or args.lstrip().startswith("{")):
+                pass  # a gateway joined several deltas of one call: no new call starts with such text
+            elif new_id and it["_upstream_id"] or it["_chunk"] == self.chunks:  # one chunk names a call once
                 it = None
             elif (not it["arguments"] and flat not in self.names
                   and any(n.startswith(it["_flat"] + flat) for n in self.names)):
@@ -1134,8 +1160,10 @@ class ShimServer(http.server.ThreadingHTTPServer):
 
     def __init__(self, addr: Tuple[str, int], upstream: str, *, text_only: bool, replay_reasoning: bool,
                  api_key: Optional[str], model_override: Optional[str], log: Optional[str],
-                 timeout: float = 900):
+                 timeout: float = 900, allow_origins: Tuple[str, ...] = ()):
         super().__init__(addr, ShimHandler)
+        self.allow_origins = allow_origins
+        self.no_effort: set = set()  # models that refused a reasoning effort, so that it is not sent again
         self.timeout = timeout
         self.upstream = upstream.rstrip("/")
         self.text_only = text_only
@@ -1146,7 +1174,8 @@ class ShimServer(http.server.ThreadingHTTPServer):
 
     def handle_error(self, request: Any, client_address: Any) -> None:
         # Mostly a client that hung up. The default prints a traceback, which can quote unredacted server text.
-        info("shim: %s while answering a client" % type(sys.exc_info()[1]).__name__)
+        exc = sys.exc_info()[1]
+        info("shim: %s while answering a client: %s" % (type(exc).__name__, redact(str(exc), self.api_key)))
 
 
 class ShimHandler(http.server.BaseHTTPRequestHandler):
@@ -1155,7 +1184,8 @@ class ShimHandler(http.server.BaseHTTPRequestHandler):
 
     def log_message(self, fmt: str, *args: Any) -> None:
         if self.server.log:
-            with open(self.server.log, "a") as f:
+            # a log that cannot be written, such as one that sudo left behind, must not cost the reply
+            with contextlib.suppress(OSError), open(self.server.log, "a") as f:
                 f.write("%s %s\n" % (time.strftime("%H:%M:%S"), fmt % args))
 
     def _headers(self) -> Dict[str, str]:
@@ -1193,9 +1223,15 @@ class ShimHandler(http.server.BaseHTTPRequestHandler):
     def _from_web_page(self) -> bool:
         """Browsers send Origin with every POST. A page on another site must not spend the user's API key."""
         origin = self.headers.get("Origin")
+        if origin is None or origin in self.server.allow_origins or "*" in self.server.allow_origins:
+            return False
         with contextlib.suppress(ValueError):
-            return origin is not None and urllib.parse.urlsplit(origin).hostname not in LOOPBACK
-        return True
+            parts = urllib.parse.urlsplit(origin)
+            if parts.scheme not in ("", "http", "https"):
+                return False  # app://, file://, vscode-webview://, chrome-extension://: no website has these
+            host = parts.hostname or ""
+            return host not in LOOPBACK and not host.endswith(".localhost")
+        return True  # also "null", which any site can send from a sandboxed frame
 
     def _path(self) -> str:
         return urllib.parse.urlsplit(self.path).path.rstrip("/")
@@ -1219,7 +1255,8 @@ class ShimHandler(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         if self._from_web_page():
-            return self._send_json(403, {"error": {"message": "cu-local shim does not serve web pages"}}, close=True)
+            return self._send_json(403, {"error": {"message": "cu-local shim does not serve web pages from other sites "
+                                                              "(cu-local shim --allow-origin ORIGIN allows one)"}}, close=True)
         if not self._path().endswith("/responses"):
             return self._send_json(404, {"error": {"message": "cu-local shim only serves /v1/responses"}}, close=True)
         try:
@@ -1235,6 +1272,8 @@ class ShimHandler(http.server.BaseHTTPRequestHandler):
                                             model_override=self.server.model_override)
         except (ValueError, TypeError, AttributeError, RecursionError) as e:
             return self._send_json(400, {"error": {"message": self._redact("invalid Responses request: %s" % e)}})
+        if chat["model"] in self.server.no_effort:
+            chat.pop("reasoning_effort", None)
         while True:
             up = urllib.request.Request(self.server.upstream + "/chat/completions",
                                         data=json.dumps(chat).encode(), headers=self._headers(), method="POST")
@@ -1244,9 +1283,11 @@ class ShimHandler(http.server.BaseHTTPRequestHandler):
             except urllib.error.HTTPError as e:
                 with e:
                     body = self._redact(e.read().decode("utf-8", "replace"))
-                if e.code in (400, 422) and "reasoning_effort" in chat and re.search(r"(?i)thinking|reasoning[ _]effort", body):
+                if e.code in (400, 422) and "reasoning_effort" in chat and lacks_effort(body):
                     # Codex always sends an effort, and Ollama refuses one for a model that cannot think.
                     del chat["reasoning_effort"]
+                    self.server.no_effort.add(chat["model"])
+                    info("note: going on without a reasoning effort, because the server says: %s" % " ".join(body.split())[:200])
                     continue
                 self.log_message("upstream HTTP %s", e.code)
                 return self._send_json(e.code if e.code >= 400 else 502,
@@ -1305,9 +1346,10 @@ class ShimHandler(http.server.BaseHTTPRequestHandler):
 def start_shim(upstream: str, *, host: str = "127.0.0.1", port: int = 0, text_only: bool = False,
                replay_reasoning: bool = False, api_key: Optional[str] = None,
                model_override: Optional[str] = None, log: Optional[str] = None,
-               timeout: float = 900) -> ShimServer:
+               timeout: float = 900, allow_origins: Tuple[str, ...] = ()) -> ShimServer:
     srv = ShimServer((host, port), upstream, text_only=text_only, replay_reasoning=replay_reasoning,
-                     api_key=api_key, model_override=model_override, log=log, timeout=timeout)
+                     api_key=api_key, model_override=model_override, log=log, timeout=timeout,
+                     allow_origins=allow_origins)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     return srv
 
@@ -1338,7 +1380,7 @@ def probe_responses(base_url: str, model: str, api_key: Optional[str] = None,
     res: Dict[str, Any] = {}
     for _ in range(max(1, attempts)):
         res = _probe_responses_once(base_url, model, api_key, timeout, effort)
-        if res.get("ok") or str(res.get("reason", "")).startswith(("HTTP", "unreachable", "no answer")):
+        if res.get("ok") or str(res.get("reason", "")).startswith(("HTTP", "unreachable", "no answer", "the server redirects")):
             break
     return res
 
@@ -1359,11 +1401,13 @@ def _probe_responses_once(base_url: str, model: str, api_key: Optional[str], tim
         code, data = http_json(base_url.rstrip("/") + "/responses", body, timeout=timeout, api_key=api_key)
     except socket.timeout:  # the server took the request; urllib reports a failed connect as URLError
         return {"ok": False, "reason": "no answer in %g s" % timeout}
+    except Redirected as e:
+        return {"ok": False, "reason": str(e.reason)}  # an answer: this route does not serve Codex
     except Exception as e:  # noqa: BLE001
         return {"ok": False, "reason": "unreachable: %s" % e}
     dt = time.time() - t0
     if code != 200 or not isinstance(data, dict):
-        return {"ok": False, "reason": "HTTP %s" % code, "detail": error_text(data), "seconds": dt}
+        return {"ok": False, "reason": "HTTP %s" % code, "detail": error_text(data, api_key), "seconds": dt}
     calls = [o for o in data.get("output") or [] if isinstance(o, dict) and o.get("type") == "function_call"]
     kept = [c for c in calls if c.get("name") == "ping" and c.get("namespace") == "mcp__probe"]
     flat = [c for c in calls if c.get("name") == "mcp__probe__ping"]
@@ -1431,7 +1475,7 @@ def probe_chat(base_url: str, model: str, api_key: Optional[str] = None, image: 
         return {"ok": False, "reason": "unreachable: %s" % e}
     dt = time.time() - t0
     if code != 200 or not isinstance(data, dict):
-        return {"ok": False, "reason": "HTTP %s" % code, "detail": error_text(data), "seconds": dt}
+        return {"ok": False, "reason": "HTTP %s" % code, "detail": error_text(data, api_key), "seconds": dt}
     msg = ((data.get("choices") or [{}])[0].get("message")) or {}
     if image:
         ans = msg.get("content") or ""
@@ -1465,8 +1509,12 @@ class Settings:
         self.shim = getattr(ns, "shim", None) or profile.get("shim") or "auto"
         text_only = getattr(ns, "text_only", None)
         self.text_only = bool(profile.get("text_only") if text_only is None else text_only)
-        self.context_flag, self.context_saved = getattr(ns, "context", None), int(profile.get("context") or 0) or None
-        self.context = self.context_flag or self.context_saved
+        self.is_saved = bool(profile)
+        self.context_flag = getattr(ns, "context", None)
+        try:
+            self.context_saved = int(profile.get("context") or 0) or None
+        except (TypeError, ValueError):
+            die('"context" in %s is %r, not a number of tokens' % (USER_CONFIG, profile["context"]))
         self.effort = getattr(ns, "effort", None) or cfg.get("effort") or "low"
         self.allow_shell = bool(getattr(ns, "allow_shell", False))
         self.replay_reasoning = bool(getattr(ns, "replay_reasoning", False) or cfg.get("replay_reasoning"))
@@ -1479,6 +1527,11 @@ class Settings:
     @property
     def api_key(self) -> Optional[str]:
         return read_api_key(self.api_key_env)
+
+    def context_for(self, listed: Optional[int]) -> Optional[int]:
+        """--context, else the smaller of what the server lists now and what is saved: it may have been restarted
+        with less, and older llama.cpp lists the length the model was trained with."""
+        return self.context_flag or min((c for c in (listed, self.context_saved) if c), default=None)
 
 
 def resolve_model(s: Settings) -> Tuple[str, Optional[int]]:
@@ -1571,7 +1624,7 @@ def decide_shim(s: Settings, model: str) -> str:
     if s.shim in ("on", "off"):
         return "shim" if s.shim == "on" else "native"
     cfg = load_user_config()
-    key = "%s|%s" % (s.endpoint, model)
+    key = "%s|%s|%s" % (s.endpoint, model, s.effort)  # a server can take one effort and refuse another
     if key in cfg.get("probe", {}):
         return cfg["probe"][key]
     if 0 <= time.time() - cfg.get("probe_slow", {}).get(key, 0) < PROBE_RETRY:
@@ -1600,13 +1653,13 @@ def cmd_run(ns: argparse.Namespace, extra: List[str]) -> int:
     if not executable_file(codex):
         die("Codex missing or not executable at %s. Install the ChatGPT desktop app (with Codex) or set CU_CODEX." % codex)
     model, ctx = resolve_model(s)
-    # Without --context, take the smaller of what the server says now and what was saved: the server may have been
-    # restarted with less, and older llama.cpp lists the length the model was trained with.
-    context = int(s.context_flag or min((int(c) for c in (ctx, s.context_saved) if c), default=0))
+    context = s.context_for(ctx)
     if not context:
         context = 131072
         info("note: the server does not say how much context it has, so Codex is told %d tokens. Pass --context N "
-             "if it has less, or save it with: cu-local doctor --context N --save" % context)
+             "if it has less%s" % (context, ", or save it with: cu-local doctor --context N --save" if s.is_saved else ""))
+    elif not s.context_flag and context < (s.context_saved or 0):
+        info("note: the server lists %d tokens of context, so the saved %d is not used" % (context, s.context_saved))
     s.shim_mode = decide_shim(s, model)
     with contextlib.ExitStack() as resources:
         base_url = s.endpoint
@@ -1622,13 +1675,15 @@ def cmd_run(ns: argparse.Namespace, extra: List[str]) -> int:
         if screen_locked():
             info("warning: the screen is locked, so Computer Use will not see any window until you unlock it")
         env = dict(os.environ, CODEX_HOME=home)
-        bypass = env.get("NO_PROXY") or env.get("no_proxy") or ""
-        if "*" not in bypass:  # Codex would send requests for the shim on 127.0.0.1 to HTTP_PROXY, task and all
-            env["NO_PROXY"] = env["no_proxy"] = ",".join(filter(None, (bypass,) + LOOPBACK))
+        # Codex would send requests for the shim on 127.0.0.1 to HTTP_PROXY, task and all.
+        for name in [n for n in ("NO_PROXY", "no_proxy") if n in env] or ["NO_PROXY", "no_proxy"]:
+            hosts = [h.strip() for h in env.get(name, "").split(",") if h.strip()]
+            if "*" not in hosts:
+                env[name] = ",".join(hosts + [h for h in LOOPBACK if h not in hosts])
         if s.api_key:
             env[s.api_key_env] = s.api_key  # in native mode Codex reads the variable itself
         # "--", because an extra flag that takes several values (-i a.png) would take the task for one more.
-        argv = [codex, "exec", "--skip-git-repo-check", "-C", ns.cwd or work] + extra + ["--", ns.task]
+        argv = [codex, "exec", "--skip-git-repo-check", "-C", ns.cwd or work] + extra + ([] if "--" in extra else ["--"]) + [ns.task]
         if ns.verbose:
             info("model=%s context=%d mode=%s text_only=%s" % (model, context, s.shim_mode, s.text_only))
         return _run_codex(argv, env)
@@ -1672,7 +1727,8 @@ def _run_codex(argv: List[str], env: Dict[str, str]) -> int:
 def cmd_shim(ns: argparse.Namespace) -> int:
     key = read_api_key(ns.api_key_env)
     srv = start_shim(ns.upstream, host=ns.host, port=ns.port, text_only=ns.text_only,
-                     replay_reasoning=ns.replay_reasoning, api_key=key, model_override=ns.model)
+                     replay_reasoning=ns.replay_reasoning, api_key=key, model_override=ns.model,
+                     allow_origins=tuple(ns.allow_origin))
     info("Responses shim on http://%s:%d/v1 -> %s/chat/completions" % (ns.host, srv.server_address[1], ns.upstream))
     try:
         while True:
@@ -1759,11 +1815,13 @@ def cmd_doctor(ns: argparse.Namespace) -> int:
     if models and not {model, model + ":latest"} & {m["id"] for m in models}:
         row(None, "model", "%s is not in the /models list%s" % (model, "" if ns.model else ": pass --model to change it"))
     listed = detect_context(models, model)
-    ctx = settings.context_flag or listed or settings.context_saved
+    ctx = settings.context_for(listed)
     if ctx:
-        source = " (--context)" if settings.context_flag else "" if listed else " (saved)"
-        row(True if ctx >= 32768 else None, "context window",
-            "%d tokens%s%s" % (ctx, source, "" if ctx >= 32768 else ": cu-local needs >= 32k"))
+        source = []
+        if ctx != listed:
+            source = ["--context" if settings.context_flag else "saved"] + (["/models lists %d" % listed] if listed else [])
+        row(True if 32768 <= ctx <= (listed or ctx) else None, "context window", "%d tokens%s%s" % (
+            ctx, " (%s)" % "; ".join(source) if source else "", "" if ctx >= 32768 else ": cu-local needs >= 32k"))
     else:
         row(None, "context window", "the server does not say, so run assumes 131072: if it has less, pass --context N")
     pr, pc = probe_responses(endpoint, model, key, effort=settings.effort), None
@@ -1806,14 +1864,16 @@ def cmd_doctor(ns: argparse.Namespace) -> int:
     # The command has to do what was checked here, also where something else is saved.
     if text_only or settings.text_only:
         flags.append("--text-only" if text_only else "--no-text-only")
-    if ctx != min((c for c in (listed, settings.context_saved) if c), default=None):
+    if ctx and (ctx != listed or ctx > (settings.context_saved or ctx)):
         flags.extend(["--context", str(ctx)])
     print('\nRecommended: cu-local run %s "<task>"' % shlex.join(flags))
     if ns.save:
         with edit_user_config() as cfg:
             cfg.update({"endpoint": endpoint, "model": model, "shim": "on" if mode == "shim" else "off",
                         "text_only": text_only})
-            for field, value in (("api_key_env", settings.api_key_env), ("context", ctx)):
+            for field, value in (("api_key_env", settings.api_key_env), 
+                                 # run asks the server every time, so a saved copy of its answer could only go stale
+                                 ("context", ctx if ctx != listed else None)):
                 if value is None:
                     cfg.pop(field, None)
                 else:
@@ -1914,7 +1974,7 @@ def cmd_bench(ns: argparse.Namespace, extra: List[str]) -> int:
     for t in tasks:
         if t not in BENCH_TASKS:
             die("unknown task %s (choose from %s)" % (t, ", ".join(BENCH_TASKS)))
-    load_user_config()  # every worker reads it, so a malformed one should stop the bench here, with the reason
+    key = Settings(ns, require_endpoint=False).api_key  # stops here, with the reason, if the settings are malformed
     # A visible folder: hidden paths (~/.cu-local) make Save dialogs needlessly hard.
     parent = os.path.realpath(os.path.expanduser(ns.out))
     os.makedirs(parent, exist_ok=True)
@@ -1990,6 +2050,7 @@ def cmd_bench(ns: argparse.Namespace, extra: List[str]) -> int:
             ok = rc == 0 and bench_verify(t, d, last, token)
             usage = {"input_tokens": 0, "cached_input_tokens": 0, "output_tokens": 0}
             calls = shell = 0
+            failure = ""
             with open(os.path.join(d, "events.jsonl"), errors="replace") as f:
                 for line in f:
                     with contextlib.suppress(ValueError, AttributeError, TypeError):  # not shaped like an event
@@ -1997,6 +2058,8 @@ def cmd_bench(ns: argparse.Namespace, extra: List[str]) -> int:
                         if e.get("type") == "turn.completed":
                             for k in usage:
                                 usage[k] += int((e.get("usage") or {}).get(k) or 0)
+                        if e.get("type") in ("error", "turn.failed"):
+                            failure = str(e.get("message") or (e.get("error") or {}).get("message") or "")
                         it = e.get("item") or {}
                         if e.get("type") == "item.completed" and it.get("type") == "mcp_tool_call":
                             calls += 1
@@ -2009,9 +2072,10 @@ def cmd_bench(ns: argparse.Namespace, extra: List[str]) -> int:
             print("  %s %-10s #%d  %6.1fs  %3d calls  %8d in  %6d out" % (
                 _mark(ok), t, rep, secs, calls, usage["input_tokens"], usage["output_tokens"]))
             if rc not in (0, 124):
-                with open(os.path.join(d, "stderr.txt"), errors="replace") as f:
-                    for reason in f.read().strip().splitlines()[-1:]:
-                        print("      exit %d: %s" % (rc, reason[:300]))
+                if not failure:  # Codex reports a failed turn as an event, and cu-local its own errors on stderr
+                    with open(os.path.join(d, "stderr.txt"), errors="replace") as f:
+                        failure = "".join(f.read().strip().splitlines()[-1:])
+                print("      exit %d: %s" % (rc, error_text(failure, key)))
         if results and results[-1].get("skipped"):
             break
     _quit_apps(ns.quit_apps)
@@ -2075,6 +2139,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--text-only", action="store_true")
     p.add_argument("--replay-reasoning", action="store_true")
     p.add_argument("--api-key-env")
+    p.add_argument("--allow-origin", action="append", default=[], metavar="ORIGIN",
+                   help="also serve browser requests from this origin, e.g. http://gpu-box:3000 (* for any; repeatable)")
 
     p = sub.add_parser("bench", help="run the reference tasks and verify the results")
     add_run_args(p)

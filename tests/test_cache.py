@@ -21,6 +21,11 @@ class ProbeRetryTests(unittest.TestCase):
             self.assertEqual(cu.decide_shim(settings, "m"), "native")
             self.assertEqual(cu.decide_shim(settings, "m"), "native")
             self.assertEqual(probe.call_count, 2)
+            self.assertEqual(probe.call_args.kwargs["effort"], settings.effort)
+            settings.effort, probe.side_effect = "none", [{"ok": False, "reason": "HTTP 400"}]
+            self.assertEqual(cu.decide_shim(settings, "m"), "shim")  # its own answer, which must not replace the first
+            settings.effort = "low"
+            self.assertEqual(cu.decide_shim(settings, "m"), "native")
 
     def test_transient_probe_detail_is_not_written_to_the_terminal(self):
         settings = SimpleNamespace(endpoint="https://example.invalid/v1", shim="auto", api_key=None, effort="low")

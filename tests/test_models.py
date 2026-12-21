@@ -59,7 +59,7 @@ class ModelDiscoveryTests(unittest.TestCase):
     def test_recommended_command_does_what_was_checked(self):
         saved = {"endpoint": self.URL, "model": "m", "shim": "on", "text_only": True, "context": 32768, "api_key_env": "BOX_KEY"}
         command = self.command(self.doctor("--api-key-env", "", saved=saved, return_value=self.LIST)[1])
-        for flag in ("--shim off", "--no-text-only", "--context 65536", "--api-key-env ''"):
+        for flag in ("--shim off", "--no-text-only", "--context 32768", "--api-key-env ''"):
             self.assertIn(flag, command)
         plain = self.command(self.doctor(return_value=self.LIST)[1])
         for flag in ("text-only", "--context", "--api-key-env"):
@@ -91,3 +91,21 @@ class ModelDiscoveryTests(unittest.TestCase):
         for data, text in (({"error": {"message": "a\nb"}}, "a b"), ({"error": "plain"}, "plain"), ({"detail": "Not Found"}, "Not Found"),
                            ({"message": "m"}, "m"), ("<html>", "<html>"), ({"error": {"code": 5}}, "{'code': 5}")):
             self.assertEqual(cu.error_text(data), text)
+
+    def test_long_key_is_hidden_before_the_text_is_cut(self):
+        key = "k" * 300
+        for data in ("invalid token: " + key, {"error": {"message": "x" * 190 + key}}):
+            self.assertNotIn("kkk", cu.error_text(data, key))
+        with patch.object(cu, "http_json", return_value=(401, "bad " + key)):
+            self.assertEqual(cu.probe_chat(self.URL, "m", key)["detail"], "bad [redacted]")
+            self.assertEqual(cu.probe_responses(self.URL, "m", key)["detail"], "bad [redacted]")
+
+    def test_doctor_and_run_use_the_same_context(self):
+        saved = {"endpoint": self.URL, "model": "m"}
+        for flags, stored, shown, kept in (((), 32768, "32768 tokens (saved; /models lists 65536)", 32768), ((), 131072, "65536 tokens", None),
+                                           (("--context", "131072"), None, "131072 tokens (--context; /models lists 65536)", 131072),
+                                           (("--context", "65536"), 32768, "65536 tokens", None), ((), None, "65536 tokens", None)):
+            with self.subTest(flags=flags, stored=stored):
+                _, out, cfg = self.doctor("--save", *flags, saved=dict(saved, **({"context": stored} if stored else {})), return_value=self.LIST)
+                self.assertIn(shown, out)
+                self.assertEqual(cfg.get("context"), kept)

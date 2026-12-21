@@ -1,5 +1,6 @@
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -15,6 +16,7 @@ class InstallTargetTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertEqual(list(target.iterdir()), [])
 
+    @unittest.skipUnless(shutil.which("curl"), "needs curl")
     def test_download_that_is_no_cu_local_does_not_replace_a_working_install(self):
         installer = Path(__file__).resolve().parents[1] / "install.sh"
         for download in ("", "print('hello')\n", "<html></html>\n"):

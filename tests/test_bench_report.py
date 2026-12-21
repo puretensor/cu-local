@@ -73,6 +73,16 @@ class BenchReportTests(unittest.TestCase):
         self.assertIn("exit 1: cu-local: no endpoint", out)
         self.assertNotIn("probing", out)
 
+    def test_failed_turn_is_the_reason_and_not_a_note(self):
+        def fail(_folder, stdout, stderr):
+            stdout.write('{"type":"error","message":"retrying"}\n{"type":"turn.failed","error":{"message":"HTTP 400: no tools"}}\n')
+            stderr.write("cu-local: using shim mode\n")
+            stdout.flush(), stderr.flush()
+            return 1
+
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertIn("exit 1: HTTP 400: no tools", self.bench(tmp, [fail], "--tasks", "finder")[1])
+
     def test_malformed_settings_stop_the_bench_before_the_first_task(self):
         with tempfile.TemporaryDirectory() as tmp:
             result, out, _ = self.bench(tmp, [], "--endpoint", "http://test.invalid/v1", config='{"model": "m",}')

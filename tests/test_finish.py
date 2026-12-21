@@ -45,7 +45,7 @@ class StreamTerminationTests(unittest.TestCase):
         body = json.dumps({"input": "demo", "stream": False}).encode()
         handler.path, handler.rfile = "/v1/responses", io.BytesIO(body)
         handler.headers = {"Content-Length": str(len(body))}
-        handler.server = SimpleNamespace(api_key=None, upstream="http://test.invalid/v1", timeout=2,
+        handler.server = SimpleNamespace(no_effort=set(), api_key=None, upstream="http://test.invalid/v1", timeout=2,
                                          text_only=False, replay_reasoning=False, model_override=None)
         handler._send_json = Mock()
         reply = io.BytesIO(b'{"choices":[{"message":{"content":"part"},"finish_reason":"error"}]}')
