@@ -37,7 +37,7 @@ import urllib.parse
 import uuid
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
-__version__ = "1.1.42"
+__version__ = "1.1.43"
 
 # --------------------------------------------------------------------------- paths
 
@@ -1914,6 +1914,7 @@ def cmd_bench(ns: argparse.Namespace, extra: List[str]) -> int:
     for t in tasks:
         if t not in BENCH_TASKS:
             die("unknown task %s (choose from %s)" % (t, ", ".join(BENCH_TASKS)))
+    load_user_config()  # every worker reads it, so a malformed one should stop the bench here, with the reason
     # A visible folder: hidden paths (~/.cu-local) make Save dialogs needlessly hard.
     parent = os.path.realpath(os.path.expanduser(ns.out))
     os.makedirs(parent, exist_ok=True)
@@ -1924,7 +1925,18 @@ def cmd_bench(ns: argparse.Namespace, extra: List[str]) -> int:
     except FileExistsError:
         root = tempfile.mkdtemp(prefix=stamp + "-", dir=parent)
     me = os.path.abspath(sys.argv[0])
-    results = []
+    results: List[Dict[str, Any]] = []
+    report = os.path.join(root, "results.json")
+
+    def save_report() -> int:
+        """Write results.json and return how many runs passed. After every task: a stopped bench keeps what it has,
+        and "planned" shows that something is missing."""
+        passed = sum(1 for r in results if r["ok"])
+        _write_atomic(report, json.dumps({
+            "version": __version__, "endpoint_kind": ns.label or "", "passed": passed, "total": len(results),
+            "planned": ns.repeats * len(tasks), "results": results}, indent=2))
+        return passed
+
     open_apps = [a for a in BENCH_APPS if _running(a)]
     if open_apps and not ns.quit_apps:
         info("%s already open. The bench works around open windows; pass --quit-apps to quit them "
@@ -1980,7 +1992,7 @@ def cmd_bench(ns: argparse.Namespace, extra: List[str]) -> int:
             calls = shell = 0
             with open(os.path.join(d, "events.jsonl"), errors="replace") as f:
                 for line in f:
-                    with contextlib.suppress(ValueError):
+                    with contextlib.suppress(ValueError, AttributeError, TypeError):  # not shaped like an event
                         e = json.loads(line)
                         if e.get("type") == "turn.completed":
                             for k in usage:
@@ -1993,20 +2005,21 @@ def cmd_bench(ns: argparse.Namespace, extra: List[str]) -> int:
             r = {"task": t, "rep": rep, "ok": ok, "rc": rc, "seconds": round(secs, 1), "tool_calls": calls,
                  "shell_calls": shell, **usage}
             results.append(r)
+            save_report()
             print("  %s %-10s #%d  %6.1fs  %3d calls  %8d in  %6d out" % (
                 _mark(ok), t, rep, secs, calls, usage["input_tokens"], usage["output_tokens"]))
+            if rc not in (0, 124):
+                with open(os.path.join(d, "stderr.txt"), errors="replace") as f:
+                    for reason in f.read().strip().splitlines()[-1:]:
+                        print("      exit %d: %s" % (rc, reason[:300]))
         if results and results[-1].get("skipped"):
             break
     _quit_apps(ns.quit_apps)
-    passed = sum(1 for r in results if r["ok"])
-    summary = {"version": __version__, "endpoint_kind": ns.label or "", "passed": passed, "total": len(results),
-               "results": results}
-    with open(os.path.join(root, "results.json"), "w") as f:
-        json.dump(summary, f, indent=2)
+    passed = save_report()
     if any(r.get("skipped") for r in results):
         print("\nStopped early: the screen is locked. Unlock the Mac and run again.")
         return 2
-    print("\n%d/%d passed. Results: %s" % (passed, len(results), os.path.join(root, "results.json")))
+    print("\n%d/%d passed. Results: %s" % (passed, len(results), report))
     return 0 if passed == len(results) else 1
 
 

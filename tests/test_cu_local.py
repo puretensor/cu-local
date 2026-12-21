@@ -8,9 +8,15 @@ import importlib.util
 import json
 import os
 import sys
+import tempfile
 import threading
 import unittest
 import urllib.request
+
+# The settings, servers and proxies of whoever runs the tests must not reach them, nor the tests a real ~/.cu-local.
+for _name in [n for n in os.environ if n.startswith("CU_") or n.lower().endswith("_proxy")]:
+    del os.environ[_name]
+os.environ["CU_LOCAL_HOME"] = os.path.join(tempfile.gettempdir(), "cu-local-tests-%d" % os.getpid())  # does not exist
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 spec = importlib.util.spec_from_file_location("cu_local", os.path.join(HERE, "..", "cu_local.py"))

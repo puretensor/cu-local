@@ -1,10 +1,14 @@
 #!/bin/sh
 # Fail if the tree contains private addresses, home paths, usernames or tokens.
 # Run before every push to the public repo. Prints "clean" on success; any
-# match or any file that cannot be scanned is a failure.
+# match, any file that cannot be scanned and an empty scan is a failure.
 # LEAK_SCAN_ROOT overrides the tree (default: this repo).
+# LEAK_SCAN_EXTRA overrides the file with extra private terms (hostnames,
+# names), one regex per line, which is kept outside the repo.
 set -u
 ROOT="${LEAK_SCAN_ROOT:-$(cd "$(dirname "$0")/.." && pwd)}"
+EXTRA="${LEAK_SCAN_EXTRA:-$HOME/.config/cu-local/leak-terms}"
+case "$EXTRA" in /*) ;; *) EXTRA="$PWD/$EXTRA" ;; esac
 cd "$ROOT" || exit 2
 
 PATTERNS='(^|[^0-9.])10\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}
@@ -21,18 +25,31 @@ hf_[A-Za-z0-9]{20,}
 AKIA[0-9A-Z]{16}
 xox[baprs]-[A-Za-z0-9-]{10,}
 -----BEGIN [A-Z ]*PRIVATE KEY'
-# Extra private terms (hostnames, names), one regex per line, kept outside the repo.
-EXTRA="${LEAK_SCAN_EXTRA:-$HOME/.config/cu-local/leak-terms}"
 
 PAT=$(mktemp); LIST=$(mktemp); OUT=$(mktemp)
 trap 'rm -f "$PAT" "$LIST" "$OUT"' EXIT
 printf '%s\n' "$PATTERNS" > "$PAT"
-[ -f "$EXTRA" ] && grep -v '^[[:space:]]*$' "$EXTRA" >> "$PAT"
+if [ -e "$EXTRA" ] || [ -n "${LEAK_SCAN_EXTRA:-}" ]; then
+  # Terms that cannot be applied must not end in "clean". A CR at the end of a
+  # line, from a Windows editor, would become part of the term.
+  if ! tr -d '\r' < "$EXTRA" > "$OUT"; then
+    echo "leak-scan: cannot read the private terms in $EXTRA" >&2
+    exit 2
+  fi
+  grep -v '^[[:space:]]*$' "$OUT" >> "$PAT"
+else
+  echo "leak-scan: no private terms in $EXTRA, so only the built-in patterns are checked" >&2
+fi
 
 if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   git ls-files -z --cached --others --exclude-standard -- . ':(exclude,literal)scripts/leak-scan.sh' > "$LIST" || exit 2
 else
   find . -type f -not -path './.git/*' -not -path './scripts/leak-scan.sh' -print0 > "$LIST" || exit 2
+fi
+
+if ! [ -s "$LIST" ]; then
+  echo "leak-scan: found no files to scan in $ROOT" >&2
+  exit 2
 fi
 
 # grep exit status: 0 match, 1 no match, 2 error. Treat errors as failures.
