@@ -46,7 +46,7 @@ The shim is stateless: Codex sends `store: false` and the full history on every 
 | `reasoning` items | dropped, or `reasoning_content` with `--replay-reasoning` |
 | `function_call` (with `namespace`) | assistant `tool_calls`, name `namespace__name` |
 | `function_call_output` with images | `tool` message (text), then a `user` message carrying the images |
-| `namespace` tools | flattened to `namespace__name` functions |
+| `namespace` tools | flattened to `namespace__name` functions (shortened with a hash over 64 characters; `_2` is added if the name is taken) |
 | `custom`, `web_search` tools | dropped |
 
 | Chat stream delta | Responses events |
@@ -56,8 +56,11 @@ The shim is stateless: Codex sends `store: false` and the full history on every 
 | `content` | `output_item.added` (message), `content_part.added`, `output_text.delta`, then `.done` |
 | `tool_calls[i]` | `output_item.added` (function_call, namespace restored), `function_call_arguments.delta`, then `.done` |
 | `usage` (via `stream_options.include_usage`) | `response.completed` with `usage` (zeros if the server sends none) |
-| `finish_reason: length` | `response.incomplete` |
+| `finish_reason` is `length` or `content_filter`, or the stream stops without one after partial output | `response.incomplete` |
+| `finish_reason` is `error`, `abort` or another failure | `response.failed`; an unfinished call is not passed on |
 
 ## Endpoint probing
 
-`doctor` (and the first `run` against a new server) sends one `/v1/responses` request with a namespaced `ping` tool. If a namespaced call comes back, Codex can use the server directly. If not, it retries once, then falls back to the shim. The decision is cached in `~/.cu-local/config.json`, and `--shim on|off` overrides it.
+`doctor` sends one `/v1/responses` request with a namespaced `ping` tool, and so does `run` when it has no answer yet for this server and model. If a namespaced call comes back, Codex can use the server directly. If not, it retries once, then falls back to the shim. `run` remembers a clear answer in `~/.cu-local/config.json`, `doctor` stores it with `--save`, and `--shim on|off` overrides it.
+
+A server that is busy or down (HTTP 503, a refused connection) has not answered the question: that run uses the shim, and the next one asks again. If the server takes the request but does not reply within two minutes, or a gateway gives up on it (HTTP 504 or 524), `run` uses the shim for an hour before it asks again. `doctor` repeats a probe that failed in one of these ways as soon as a chat request shows that the server is up, and goes by the second answer.

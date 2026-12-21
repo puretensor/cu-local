@@ -32,3 +32,27 @@ class SchemaAlternativesTests(unittest.TestCase):
         out = cu.flatten_schema(schema)
         self.assertNotIn('"#/allOf/', json.dumps(out))
         self.assertEqual(out["properties"]["count"], {"type": "integer"})
+
+    def test_argument_of_one_branch_keeps_its_schema(self):
+        x, text = {"type": "integer", "description": "X pixel"}, {"type": "string", "enum": ["a", "b"]}
+        for key in ("oneOf", "anyOf"):
+            for extra in ({}, {"additionalProperties": True}, {"additionalProperties": {}}, {"additionalProperties": False}):
+                with self.subTest(key=key, extra=extra):
+                    out = cu.flatten_schema({key: [dict(extra, properties={"action": {"const": "click"}, "x": x}),
+                                                   dict(extra, properties={"action": {"const": "type"}, "text": text})]})
+                    self.assertEqual(out["properties"], {"action": {"anyOf": [{"const": "click"}, {"const": "type"}]},
+                                                         "x": x, "text": text})
+
+    def test_null_keywords_in_a_branch(self):
+        for key in ("oneOf", "anyOf", "allOf"):
+            for extra in ({"properties": None}, {"properties": {"b": {}}, "additionalProperties": None}, {"properties": {"a": None}}):
+                with self.subTest(key=key, extra=extra):
+                    out = cu.flatten_schema({key: [{"properties": {"a": {"type": "string"}}}, extra]})
+                    self.assertIn("a", out["properties"])
+                    self.assertNotIn(None, out["properties"].values())
+                    self.assertNotIn(None, out["properties"]["a"].get("anyOf", []))
+
+    def test_argument_forbidden_by_one_branch_keeps_the_schema_of_the_other(self):
+        for key in ("oneOf", "anyOf"):
+            out = cu.flatten_schema({key: [{"properties": {"x": {"type": "integer"}}}, {"properties": {"x": False, "y": False}}]})
+            self.assertEqual(out["properties"], {"x": {"type": "integer"}})

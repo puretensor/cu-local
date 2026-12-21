@@ -33,3 +33,28 @@ class ToolIdentityTests(unittest.TestCase):
         chat, current_names = cu.translate_request(req)
         history_name = chat["messages"][0]["tool_calls"][0]["function"]["name"]
         self.assertNotIn(history_name, current_names)
+
+    def test_flat_name_without_a_namespace_means_the_namespaced_tool(self):
+        # tool_choice has no namespace field in the Responses API, and old Codex histories carry none either.
+        long_name = "n" * 70
+        tools = [{"type": "namespace", "name": "sample", "tools": [{"type": "function", "name": n} for n in ("add", long_name)]}]
+        for name in ("add", long_name):
+            ref = {"type": "function", "name": "sample__" + name}
+            chat, names = cu.translate_request({"tools": tools, "tool_choice": ref, "input": [
+                dict(ref, type="function_call", arguments="{}", call_id="c"),
+                {"type": "function_call_output", "call_id": "c", "output": "1"}]})
+            with self.subTest(name=name):
+                self.assertEqual(names.get(chat["tool_choice"]["function"]["name"]), ("sample", name))
+                self.assertEqual(names.get(chat["messages"][0]["tool_calls"][0]["function"]["name"]), ("sample", name))
+
+    def test_flat_name_shared_by_two_tools_is_not_guessed(self):
+        tools = [{"type": "namespace", "name": ns, "tools": [{"type": "function", "name": n}]} for ns, n in (("a", "b__c"), ("a__b", "c"))]
+        chat, names = cu.translate_request({"input": "x", "tools": tools, "tool_choice": {"type": "function", "name": "a__b__c"}})
+        self.assertNotIn(chat["tool_choice"]["function"]["name"], names)
+
+    def test_empty_namespace_is_no_namespace(self):
+        for tools in ([{"type": "function", "name": "f"}], [{"type": "namespace", "name": "", "tools": [{"type": "function", "name": "f"}]}]):
+            for ref in ({"name": "f"}, {"name": "f", "namespace": ""}):
+                with self.subTest(tools=tools, ref=ref):
+                    chat, _ = cu.translate_request({"input": "x", "tools": tools, "tool_choice": dict(ref, type="function")})
+                    self.assertEqual(chat["tool_choice"]["function"]["name"], "f")
