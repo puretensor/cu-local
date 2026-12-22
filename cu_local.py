@@ -37,7 +37,7 @@ import urllib.parse
 import uuid
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
-__version__ = "1.1.44"
+__version__ = "1.1.45"
 
 # --------------------------------------------------------------------------- paths
 
@@ -834,7 +834,29 @@ def translate_request(req: Dict[str, Any], *, text_only: bool = False, replay_re
     effort = (req.get("reasoning") or {}).get("effort")
     if effort:
         out["reasoning_effort"] = effort
+    response_format = chat_response_format((req.get("text") or {}).get("format"))
+    if response_format:
+        out["response_format"] = response_format
     return out, names
+
+
+def chat_response_format(fmt: Any) -> Optional[Dict[str, Any]]:
+    """Responses `text.format` as the chat `response_format`. Plain text needs none; a format that cannot be
+    translated is left out rather than guessed."""
+    if not isinstance(fmt, dict):
+        return None
+    if fmt.get("type") == "json_object":
+        return {"type": "json_object"}
+    if fmt.get("type") == "json_schema" and isinstance(fmt.get("schema"), dict):
+        # Chat nests what Responses puts beside the type, and its name allows fewer characters.
+        name = re.sub(r"[^A-Za-z0-9_-]", "_", str(fmt.get("name") or "response"))[:64]
+        schema: Dict[str, Any] = {"name": name, "schema": fmt["schema"]}
+        if fmt.get("strict") is not None:
+            schema["strict"] = bool(fmt["strict"])
+        if isinstance(fmt.get("description"), str):
+            schema["description"] = fmt["description"]
+        return {"type": "json_schema", "json_schema": schema}
+    return None
 
 
 class UpstreamError(RuntimeError):
@@ -850,6 +872,20 @@ def lacks_effort(error: str) -> bool:
         return False
     no, name = r"(?:un(?:recognized|supported|known|expected)|extra|not (?:supported|permitted|allowed|support))", r"reasoning[ _]?effort"
     return bool(re.search(r"(?is)%s.{0,80}%s|%s.{0,80}%s" % (no, name, name, no), error))
+
+
+def refuses_required(error: str) -> bool:
+    """Does an error say that the server takes no tool_choice "required"?"""
+    return bool(re.search(r"(?i)tool_choice", error) and re.search(r"(?i)required|'none'|\"none\"|literal|one of|named", error)
+                and not re.search(r"(?i)context|too long|token", error))
+
+
+def only_tool_choice(chat: Dict[str, Any]) -> Any:
+    """What stands in for "required": the one tool, named, or else "auto"."""
+    tools = chat.get("tools") or []
+    if len(tools) == 1 and isinstance(tools[0].get("function"), dict) and tools[0]["function"].get("name"):
+        return {"type": "function", "function": {"name": tools[0]["function"]["name"]}}
+    return "auto"
 
 
 def _is_json(text: str) -> bool:
@@ -1163,6 +1199,7 @@ class ShimServer(http.server.ThreadingHTTPServer):
                  timeout: float = 900, allow_origins: Tuple[str, ...] = ()):
         super().__init__(addr, ShimHandler)
         self.allow_origins = allow_origins
+        self.no_required = False  # the server refused tool_choice "required" (TensorRT-LLM up to 1.2)
         self.no_effort: set = set()  # models that refused a reasoning effort, so that it is not sent again
         self.timeout = timeout
         self.upstream = upstream.rstrip("/")
@@ -1274,6 +1311,8 @@ class ShimHandler(http.server.BaseHTTPRequestHandler):
             return self._send_json(400, {"error": {"message": self._redact("invalid Responses request: %s" % e)}})
         if chat["model"] in self.server.no_effort:
             chat.pop("reasoning_effort", None)
+        if getattr(self.server, "no_required", False) and chat.get("tool_choice") == "required":
+            chat["tool_choice"] = only_tool_choice(chat)
         while True:
             up = urllib.request.Request(self.server.upstream + "/chat/completions",
                                         data=json.dumps(chat).encode(), headers=self._headers(), method="POST")
@@ -1288,6 +1327,13 @@ class ShimHandler(http.server.BaseHTTPRequestHandler):
                     del chat["reasoning_effort"]
                     self.server.no_effort.add(chat["model"])
                     info("note: going on without a reasoning effort, because the server says: %s" % " ".join(body.split())[:200])
+                    continue
+                if e.code in (400, 422) and chat.get("tool_choice") == "required" and refuses_required(body):
+                    # Some servers take only "none", "auto" or one named function. Forcing the only tool is what
+                    # "required" means with one tool; with several, "auto" is the closest they offer.
+                    chat["tool_choice"] = only_tool_choice(chat)
+                    self.server.no_required = True
+                    info("note: going on without tool_choice required, because the server says: %s" % " ".join(body.split())[:200])
                     continue
                 self.log_message("upstream HTTP %s", e.code)
                 return self._send_json(e.code if e.code >= 400 else 502,
@@ -1385,9 +1431,14 @@ def probe_responses(base_url: str, model: str, api_key: Optional[str] = None,
     return res
 
 
+# Room for a thinking model to think before it calls the tool, and above the budget a gateway derives from the
+# effort. The answer is one short tool call, so a larger limit costs nothing.
+PROBE_MAX_OUTPUT_TOKENS = 4096
+
+
 def _probe_responses_once(base_url: str, model: str, api_key: Optional[str], timeout: float, effort: str) -> Dict[str, Any]:
     body = {
-        "model": model, "stream": False, "max_output_tokens": 256, "store": False,
+        "model": model, "stream": False, "max_output_tokens": PROBE_MAX_OUTPUT_TOKENS, "store": False,
         "reasoning": {"effort": effort},  # Codex sends one too, and some servers refuse it for some models
         "input": [{"type": "message", "role": "user", "content": [
             {"type": "input_text", "text": "Call the ping tool with value 42. Do not answer in text."}]}],
@@ -1966,6 +2017,13 @@ def cmd_bench(ns: argparse.Namespace, extra: List[str]) -> int:
             raise SystemExit(128 + signum)  # unwinds through the worker cleanup
     for sig in stops:
         signal.signal(sig, on_term)
+
+    def on_int(signum: int, _frame: Any) -> None:
+        if launching:  # Ctrl-C while Popen has forked but not returned: stop once the worker is in hand
+            stopped_by.append(signum)
+            return
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGINT, on_int)
     tasks = [t.strip() for t in ns.tasks.split(",") if t.strip()]
     if ns.repeats < 1 or ns.timeout < 1:
         die("--repeats and --timeout must both be positive")
