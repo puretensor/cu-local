@@ -23,6 +23,26 @@ signal.signal(signal.SIGHUP, getattr(signal, sys.argv[4]))
 sys.argv[0] = sys.argv[2]
 sys.exit(cu.main(["bench", "--endpoint", "http://test.invalid/v1", "--tasks", "finder", "--repeats", "1", "--out", sys.argv[3]]))
 """
+# Like BENCH, but Ctrl-C lands in the middle of starting the worker: the child exists, Popen has not returned.
+BENCH_CTRL_C = """
+import importlib.util, os, signal, subprocess, sys, time
+spec = importlib.util.spec_from_file_location("cu_local", sys.argv[1])
+cu = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(cu)
+cu.screen_locked = lambda: False
+cu._running = lambda app: False
+real = subprocess.Popen
+class Launch(real):
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        while not os.path.exists(os.path.join(os.path.dirname(sys.argv[2]), "pid")):
+            time.sleep(0.01)
+        os.kill(os.getpid(), signal.SIGINT)
+        time.sleep(0.2)  # the signal arrives here, before Popen returns
+cu.subprocess.Popen = Launch
+sys.argv[0] = sys.argv[2]
+sys.exit(cu.main(["bench", "--endpoint", "http://test.invalid/v1", "--tasks", "finder", "--repeats", "1", "--out", sys.argv[3]]))
+"""
 WORKER = """
 import os, pathlib, signal, sys, time
 here = pathlib.Path(__file__)
@@ -85,3 +105,21 @@ class BenchHangupTests(unittest.TestCase):
             cu.main(["bench", "--tasks", "finder", "--repeats", "1", "--out", tmp])
         self.assertEqual(stop.exception.code, 128 + signal.SIGTERM)
         kill.assert_called_once_with(worker)
+
+    def test_ctrl_c_while_the_worker_is_being_started_still_stops_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "worker.py").write_text(WORKER % 10)
+            script = Path(__file__).resolve().parents[1] / "cu_local.py"
+            bench = subprocess.run([sys.executable, "-B", "-c", BENCH_CTRL_C, str(script), str(root / "worker.py"), str(root / "out")],
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+            worker = int((root / "pid").read_text())
+            try:
+                time.sleep(1)  # a worker left behind keeps running; a stopped one is gone and has written "clean"
+                self.assertTrue(Path(tmp, "clean").exists(), "the worker was left running")
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(worker, 0)
+                self.assertEqual(bench.returncode, 128 + signal.SIGINT)
+            finally:
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(worker, signal.SIGKILL)
